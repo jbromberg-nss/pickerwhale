@@ -39,3 +39,7 @@ included.
 `samples/` holds made-up rosters only. The names are real Formula 1 drivers (as students) and team
 principals (as teachers), all public figures; the grades, classes and `999xxx` student numbers are
 invented. Never commit a real roster; `samples/*real*` is ignored for that reason.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
