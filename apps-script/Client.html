@@ -1,0 +1,2065 @@
+<script>
+(function(){
+"use strict";
+
+/* ===========================================================================
+   PickerWhale — the client.
+
+   Ported from server/static/app.html (the self-hosted prototype) for ticket 005.
+   The wheel, the pods, the reveal and the back-row check are carried over
+   deliberately unchanged, comments and all, so that the only thing that differs
+   between the two runs is the ground underneath them.
+
+   WHAT WAS REMOVED IN THE PORT, and why:
+     - the fetch()-based server sync and the sync badge. There is no API here.
+     - the Logbook. Sessions live in the Class's sheet tab (ticket 006) and
+       writing them is the next build ticket. Saving is the one place a round
+       trip is allowed; nothing on this page has earned one.
+     - the first-run setup wizard and class creation. Classes arrive inlined.
+     - the sample-set chips. The inlined Classes are the samples now.
+     - requestFullscreen(). Ticket 002 settled that the Fullscreen API is the
+       wrong lever from inside a cross-origin frame: the browser fills the
+       screen (F11, or a managed-Chrome window shortcut), the page only hides
+       its own chrome. Nothing here keys layout off fullscreenElement, which
+       stays null under F11 anyway.
+
+   THE ONE CLAIM THIS FILE EXISTS TO TEST: after the page is served, it never
+   speaks to the server again. So it counts — visibly — every way it could.
+   =========================================================================== */
+
+/* ---- round-trip counter ---------------------------------------------------
+   A claim nobody can check is a slogan. This makes it falsifiable on the board
+   itself, with no network panel open: any access to google.script.run, any
+   fetch, any XHR increments a counter in the corner, which goes red the moment
+   it leaves zero. It is deliberately loud. */
+var CALLS = 0;
+
+/* Saves are round trips the load contract explicitly permits — "the ~1s floor may be
+   paid on save, never on use". Counting them separately is what keeps the claim
+   falsifiable now that the total is no longer expected to be zero: the number that
+   still must never move during a lesson is CALLS minus SAVES. */
+var SAVES = 0;
+
+/* Reports of something going wrong in the page. Counted apart from saves because they
+   are neither a save nor a lesson-time call — and because a number that is normally
+   zero and is not zero is the most useful thing in the panel. */
+var PROBLEMS = 0;
+
+/* ---- telling the administrator something broke ----------------------------------
+   A JavaScript error inside this frame is otherwise completely invisible from
+   outside it, and it is exactly the failure a Teacher describes as "it stopped
+   working" with nothing else to go on. So the page reports one, once, to the Log on
+   the control spreadsheet.
+
+   Once per load, deliberately: a broken render loop can throw sixty times a second,
+   and a log that fills with the same line is worse than no log. The first one carries
+   the information anyway.
+
+   What travels: the message, where it came from, and the browser. Never an Entry,
+   never a Group name. A thrown value could in principle quote data, which is why the
+   server truncates it and why this is worth saying out loud rather than assuming. */
+var problemSent = false;
+function reportProblem(message, where){
+  if(problemSent) return;
+  problemSent = true;
+  PROBLEMS++;
+  try{
+    google.script.run
+      .withSuccessHandler(function(){})
+      .withFailureHandler(function(){})
+      .reportProblem({
+        message: String(message || "").slice(0, 300),
+        where: String(where || "").slice(0, 140),
+        agent: navigator.userAgent.slice(0, 140),
+        groupId: S && S.groupId
+      });
+  }catch(e){}
+}
+
+window.addEventListener("error", function(ev){
+  reportProblem(ev.message, (ev.filename || "") + ":" + (ev.lineno || 0));
+});
+window.addEventListener("unhandledrejection", function(ev){
+  var r = ev.reason;
+  reportProblem((r && r.message) || String(r), "promise");
+});
+function paintCalls(){
+  var el = document.getElementById("m-calls");
+  if(el){ el.textContent = String(CALLS); el.setAttribute("data-zero", CALLS === 0 ? "1" : "0"); }
+}
+function bumpCall(){ CALLS++; paintCalls(); }
+/* google.script.run is injected into the page by Apps Script, and not necessarily
+   before this script runs — so try now and again after load, and remember whether
+   it ever took, in runHooked — a zero from a hook that never installed means
+   nothing, so the two are kept apart. The Judge panel that used to read these
+   numbers off the page is gone; they are still counted, and still readable from
+   the console, for whatever replaces it. Note that google.script.run
+   does its work by postMessage to the parent frame, so it shows up in neither the
+   fetch hook nor this document's resource timings: this hook is the only thing
+   that sees it. */
+var runHooked = false;
+function hookRun(){
+  if(runHooked) return;
+  try{
+    if(window.google && window.google.script && window.google.script.run){
+      var realRun = window.google.script.run;
+      Object.defineProperty(window.google.script, "run", {
+        configurable:true,
+        get:function(){ bumpCall(); return realRun; }
+      });
+      runHooked = true;
+    }
+  }catch(e){}
+}
+hookRun();
+document.addEventListener("DOMContentLoaded", hookRun);
+window.addEventListener("load", hookRun);
+if(window.fetch){
+  var realFetch = window.fetch;
+  window.fetch = function(){ bumpCall(); return realFetch.apply(this, arguments); };
+}
+if(window.XMLHttpRequest && XMLHttpRequest.prototype.open){
+  var realOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(){ bumpCall(); return realOpen.apply(this, arguments); };
+}
+
+/* ---- data -----------------------------------------------------------------
+   Inlined by doGet, read from the Teacher's own spreadsheet (ticket 017). One
+   sheet tab per Group; `id` is that tab's permanent getSheetId(), so nothing here
+   may ever key off a name.
+
+   A Group is a named list of Entries, and its KIND says what kind of list. A
+   **class** is people: it can mark someone absent and it can abbreviate a name to
+   a first name and an initial. A **custom** group is anything else — topics,
+   prompts, tasks — where both of those are nonsense, so it is not offered them.
+   The kind is not cosmetic; it decides which controls exist. */
+var GROUPS = (BOOT && BOOT.groups) || [];
+GROUPS.forEach(function(g){
+  g.saved = true;
+  g.savedName = g.name;
+  /* Sessions and the Group's current Pods arrive inlined with everything else, so
+     loading one is an array lookup rather than a wait (ticket 019). */
+  g.sessions = g.sessions || [];
+});
+
+/* The slogan is chosen server-side now and arrives in the markup — see SLOGANS in
+   Code.js. It had to move: the refusal, setting-up and error cards carry no script at
+   all, deliberately, so a page that only shows a card could never have run a picker.
+   Two copies of the list would have been the alternative, and one of them would have
+   drifted. */
+function isClassKind(){
+  var g = currentGroup();
+  return !g || g.kind !== "custom";
+}
+
+/* Eight hues running yellow → magenta, deliberately SKIPPING the red-orange arc.
+   That gap is reserved for chrome: the accent and the pointer live there, so no
+   control can ever be mistaken for a segment and the pointer never vanishes
+   against the wedge it is adjudicating. Add a red segment and this breaks.
+   Colour-blind safety is NOT settled here — that belongs to the a11y ticket.
+
+   Desaturated and luminance-matched, which is not a taste change but the thing
+   that makes ONE label colour possible. The original ran from a 0.56-luminance
+   yellow to a 0.13 indigo, so the wheel had to choose black or white per wedge
+   and ended up wearing both — which reads as an accident rather than a scheme.
+   These sit between 0.085 and 0.144, so white clears 5.4:1 on every one of them.
+   Retune a colour and keep it under 0.18 or the guard below will notice. */
+var PALETTE = ["#7C682F","#566E33","#3E6B4C","#356B72","#3A5C86","#4A4E80","#6A4677","#7E4668"];
+
+/* Pick label ink from measured luminance rather than a hand-kept list, so
+   retuning the palette can't silently leave dark text on a dark wedge. */
+function relLum(hex){
+  var c = [1,3,5].map(function(i){
+    var v = parseInt(hex.substr(i,2),16) / 255;
+    return v <= 0.03928 ? v/12.92 : Math.pow((v+0.055)/1.055, 2.4);
+  });
+  return 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2];
+}
+var INK_DARK = "#17211D", INK_LIGHT = "#FFFFFF";
+
+/* One ink for every label. That holds only while the palette stays dark enough
+   for white, so this checks rather than assumes: if an edit ever lifts a wedge
+   past the threshold, the wheel drops back to choosing per wedge — worse looking,
+   but readable — instead of silently printing white on a pale colour. */
+var ONE_INK = PALETTE.every(function(c){ return relLum(c) <= 0.18; });
+function labelInkFor(hex){
+  if(ONE_INK) return INK_LIGHT;
+  return relLum(hex) > 0.22 ? INK_DARK : INK_LIGHT;
+}
+
+var S = {
+  entries:[], mode:"single", elim:"remove", labelMode:"short", spinMs:4500,
+  /* Sound is ON by default. A wheel on a smartboard is a room-sized event and the
+     ticking is half of what makes it one; a Teacher who wants quiet mutes it once
+     and loadPrefs remembers, which is what makes this a default and not a policy. */
+  sound:true, spinning:false, current:null,
+  podBy:"size", podN:4, pods:[], selected:null, podFull:false,
+  groupId:null, theme:"deep"
+};
+
+/* The slider's three positions. Brisk enough to keep a lesson moving, long enough
+   to be an event, and the middle one that nearly everybody leaves it on. */
+var SPIN_STOPS = [2500, 4500, 7000];
+function spinStopIndex(ms){
+  var best = 1;
+  for(var i = 0; i < SPIN_STOPS.length; i++){
+    if(Math.abs(SPIN_STOPS[i] - ms) < Math.abs(SPIN_STOPS[best] - ms)) best = i;
+  }
+  return best;
+}
+
+var $ = function(id){ return document.getElementById(id); };
+var NS = "http://www.w3.org/2000/svg";
+
+/* save() stays a no-op, and ticket 018 records why rather than quietly wiring it:
+   it was advertised as the seam to the sheet and it is the wrong one. It is called
+   from marking someone absent and from rearranging Pods — per-lesson paths that must
+   never touch the spreadsheet, because a write on every Spin is exactly the load
+   contract failing. Picked and Absence belong in localStorage (ticket 006) and Pods
+   in ticket 019; the sheet is written by pushGroup() and pushDelete() below, from the
+   two places a Teacher actually asked for it. */
+function save(){}
+
+/* ---- writing to the sheet -------------------------------------------------
+   The only round trips this page makes. Everything else — every Spin, every Pod
+   sort, every switch between Groups — is an array lookup, and SAVES is counted
+   apart from CALLS so that stays something you can check rather than something
+   you are told.
+
+   A failed write is persistent and quiet: the marker stays until the save works,
+   because the thing a Teacher must not do is close the page believing the list is
+   safe. It is not a modal, because a modal in front of twenty-five children is
+   worse than a sentence that waits. */
+var saveError = null;
+var saveInFlight = false;
+
+function pushGroup(g, then){
+  if(saveInFlight) return;
+  saveInFlight = true;
+  SAVES++;
+  paintSave();
+
+  google.script.run
+    .withSuccessHandler(function(res){
+      saveInFlight = false;
+      if(!res || !res.ok){
+        if(res && res.field === "name"){
+          nameError = res.error;
+          paintName();
+          $("groupname").focus();
+        } else {
+          saveError = (res && res.error) || "The save did not go through.";
+        }
+        paintSave();
+        return;
+      }
+      saveError = null;
+      /* A new Group learns its real identity here: the sheet tab's getSheetId().
+         The made-up id it was carrying never leaves this page. */
+      if(String(g.id) !== String(res.id)){
+        var wasCurrent = String(S.groupId) === String(g.id);
+        g.id = res.id;
+        if(wasCurrent) S.groupId = res.id;
+      }
+      g.saved = true;
+      g.name = res.name;
+      g.savedName = res.name;
+      nameError = null;
+      paintName();
+      renderSessions();
+      /* Pods arranged before the Group had a tab have been waiting in memory. */
+      if(g.pods && g.pods.length) pushPods(g);
+      renderGroupPicker();
+      paintSave();
+      if(then) then();
+    })
+    .withFailureHandler(function(err){
+      saveInFlight = false;
+      saveError = (err && err.message) ? err.message : "The save did not go through.";
+      paintSave();
+    })
+    .saveGroupToSheet({ id: g.saved ? g.id : null, name: g.name, kind: g.kind, entries: g.entries });
+}
+
+function pushDelete(g, then){
+  SAVES++;
+  google.script.run
+    .withSuccessHandler(function(res){
+      if(!res || !res.ok){
+        saveError = (res && res.error) || "That group was not deleted.";
+        paintSave();
+        return;
+      }
+      saveError = null;
+      if(then) then();
+    })
+    .withFailureHandler(function(err){
+      saveError = (err && err.message) ? err.message : "That group was not deleted.";
+      paintSave();
+    })
+    .deleteGroupFromSheet(g.id);
+}
+
+/* ---- what "unsaved" means -------------------------------------------------
+   The typing box is a draft of the Group's Entries, and the Group is what the
+   sheet will hold. They are the same until someone types, and the Save button is
+   the only thing that reconciles them — so "dirty" is simply the draft not
+   matching what is stored, compared as the app compares them everywhere else:
+   trimmed, blank lines dropped. */
+function draftEntries(){
+  return $("pastebox").value.split("\n")
+    .map(function(l){ return l.trim(); })
+    .filter(function(l){ return l.length; });
+}
+
+function isDirty(){
+  var g = currentGroup();
+  if(!g) return false;
+
+  /* A Group that has never been saved is only worth saving once it is something: a
+     real name, or some Entries. Otherwise every new Group would open with the button
+     already lit, which is the state it is supposed to mean something. */
+  var draft = draftEntries();
+  if(!g.saved) return draft.length > 0 || !isDefaultName(g.name);
+
+  if(g.name !== g.savedName) return true;
+  if(draft.length !== g.entries.length) return true;
+  for(var i = 0; i < draft.length; i++){
+    if(draft[i] !== g.entries[i]) return true;
+  }
+  return false;
+}
+
+/* ---- names ----------------------------------------------------------------
+   The same rules the server enforces, checked here first. Not because the server
+   check is redundant — it is the authority, and a page can be made to say anything
+   — but because a refusal that costs a round trip arrives after the Teacher has
+   moved on, and this one arrives under their cursor while they are still typing it.
+
+   Sheets' own tab rules, plus one of ours: a name that only differs from another by
+   capitals is a slip every time, never an intention. */
+function nameProblemFor(name, g){
+  name = String(name || "").trim();
+  if(!name) return "Give this " + kindWord() + " a name.";
+  if(isDefaultName(name)) return "Give this " + kindWord() + " a name of its own.";
+  if(name.length > 100) return "That name is too long. Sheets allows 100 characters.";
+  if(/[:\\\/?*\[\]]/.test(name)) return "A name cannot contain :  \\  /  ?  *  [  or  ].";
+  for(var i = 0; i < GROUPS.length; i++){
+    if(GROUPS[i] === g) continue;
+    if(String(GROUPS[i].name || "").trim().toLowerCase() === name.toLowerCase()){
+      return "You already have a group called “" + GROUPS[i].name + "”.";
+    }
+  }
+  return "";
+}
+
+/* Set when the server refuses a name, cleared the moment the Teacher touches it —
+   which is the whole fix for a message that used to sit there until something else
+   happened to replace it. */
+var nameError = null;
+
+function paintName(){
+  var g = currentGroup();
+  var msg = nameError || (g ? nameProblemFor(g.name, g) : "");
+  /* The default name is not an error until someone tries to save under it. Saying so
+     while a Group is still called "New class" would be shouting at a blank field. */
+  if(!nameError && g && isDefaultName(g.name)) msg = "";
+  $("nameerr").textContent = msg;
+  $("nameerr").hidden = !msg;
+}
+
+function paintSave(){
+  var dirty = isDirty();
+  var g = currentGroup();
+  var hint = $("savehint");
+
+  $("usebtn").setAttribute("data-dirty", dirty ? "1" : "0");
+  $("usebtn").textContent = saveInFlight ? "Saving\u2026"
+    : (isClassKind() ? "Save class" : "Save group");
+
+  /* A failed save outranks everything else this line can say. It stays until a save
+     works, and it is a button, because telling somebody their work is not saved
+     without giving them a way to try again is just an alarm. */
+  hint.setAttribute("data-bad", saveError ? "1" : "0");
+  if(saveError){
+    hint.textContent = saveError + "  Tap to try again.";
+    return;
+  }
+  /* Names are reported beside the name field now, so this line only ever reports the
+     one thing it is next to: whether what is on screen is in the spreadsheet. */
+  hint.textContent = dirty ? "Unsaved changes."
+    : (g && g.saved ? "Saved in your spreadsheet." : "Not saved yet.");
+}
+
+/* The retry. Same call, same handler, so a save that succeeds on the second attempt
+   is indistinguishable from one that worked first time. */
+$("savehint").addEventListener("click", function(){
+  if(!saveError) return;
+  var g = currentGroup();
+  if(g) pushGroup(g);
+});
+
+/* A Group called "New class" is a Group nobody named. Refusing to save it is
+   cheaper than a tab strip full of them, and the refusal is the only moment a
+   Teacher is reliably looking at the name field. */
+var DEFAULT_NAMES = ["new class", "new group", ""];
+function isDefaultName(n){
+  return DEFAULT_NAMES.indexOf(String(n || "").trim().toLowerCase()) !== -1;
+}
+/* What the Entries of the current Group are, in a word. A Class holds names; a custom
+   group holds items, and calling a topic a name describes something that is not on the
+   wheel. Every message that mentions one goes through here. */
+function entryWord(){
+  return isClassKind() ? "name" : "item";
+}
+
+function kindWord(){
+  return isClassKind() ? "class" : "custom group";
+}
+
+/* ---- the Teacher's preferences --------------------------------------------
+   Small UI choices — how the wheel labels Entries, how long a spin runs, whether
+   a pick comes off the wheel — kept per Teacher rather than per browser, because
+   a staffroom machine may be signed into the app by whoever walked up to it: the
+   key carries the address the gate already established.
+
+   localStorage is the stopgap, not the answer. Class data belongs in the sheet
+   (ticket 006) and preferences may follow it there, which is the only way they
+   travel between a teacher's laptop and the board. **This also quietly tests
+   something 006 is resting on**: it decided Picked and Absence live in
+   localStorage, and this page is a cross-origin frame whose storage the browser
+   partitions and may refuse outright. If a preference does not survive a reload
+   here, that decision needs revisiting before anything is built on it. Every
+   access is wrapped, because a refusal throws rather than returning empty. */
+var PREF_KEY = "pw.prefs." + ((BOOT && BOOT.email) || "anon");
+
+function loadPrefs(){
+  try{
+    var raw = localStorage.getItem(PREF_KEY);
+    if(!raw) return;
+    var p = JSON.parse(raw) || {};
+    if(p.labelMode) S.labelMode = (p.labelMode === "full") ? "full" : "short";
+    if(p.spinMs) S.spinMs = parseInt(p.spinMs, 10) || S.spinMs;
+    if(p.elim) S.elim = p.elim;
+    if(typeof p.podFull === "boolean") S.podFull = p.podFull;
+    if(p.theme) S.theme = p.theme;
+    /* Tested for the type, not for truth: sound now defaults on, so a stored
+       false has to be able to win. `if(p.sound)` would silently ignore the one
+       value a Teacher who muted actually cares about. */
+    if(typeof p.sound === "boolean") S.sound = p.sound;
+  }catch(e){}
+}
+
+function savePrefs(){
+  try{
+    localStorage.setItem(PREF_KEY, JSON.stringify({
+      labelMode: S.labelMode, spinMs: S.spinMs, elim: S.elim,
+      podFull: S.podFull, theme: S.theme, sound: S.sound
+    }));
+  }catch(e){}
+}
+
+/* ---- entries -------------------------------------------------------------- */
+var nextId = 1;
+function setEntries(labels){
+  S.entries = labels.map(function(l){
+    return { id:nextId++, label:String(l).trim(), absent:false, picked:0 };
+  }).filter(function(e){ return e.label.length > 0; });
+  S.pods = []; S.selected = null;
+  var k = currentGroup();
+  if(k) k.entries = S.entries.map(function(e){ return e.label; });
+  renderGroupPicker();
+  renderAll();
+}
+function liveEntries(){
+  return S.entries.filter(function(e){
+    if(e.absent) return false;
+    if(S.mode === "single" && S.elim === "remove" && e.picked > 0) return false;
+    return true;
+  });
+}
+function presentEntries(){
+  return S.entries.filter(function(e){ return !e.absent; });
+}
+
+/* ---- text measuring ------------------------------------------------------- */
+var mcanvas = document.createElement("canvas");
+var mctx = mcanvas.getContext("2d");
+function measure(text, weight, family){
+  mctx.font = weight + " 100px " + family;
+  return mctx.measureText(text).width / 100;
+}
+
+/* ---- label styles --------------------------------------------------------- */
+/* An abbreviation that is not unique is worse than no abbreviation: "Sébastien
+   B." twice tells a room less than the full names would. So the last name keeps
+   as many letters as it takes to separate it from everyone in the Class sharing
+   a first name, and no more — Bourdais and Buemi become "Sébastien Bo…" and
+   "Sébastien Bu…", while a Jenson nobody shares stays "Jenson B.".
+
+   The two marks mean different things and are not interchangeable: a full stop
+   is an initial, an ellipsis is a truncation. One letter earns the stop; more
+   than one is a cut-off word and says so. A last name that has to be spelled out
+   whole to be distinct gets no mark at all, because nothing was left off.
+
+   Disambiguation is computed over the whole Class, not over whoever is currently
+   on the wheel, so marking someone absent cannot silently re-spell another
+   person's name mid-lesson. */
+var SHORTS = {};
+
+function rebuildShorts(){
+  var map = {}, groups = {};
+  S.entries.forEach(function(e){
+    var parts = e.label.trim().split(/\s+/);
+    if(parts.length < 2){ map[e.label] = e.label; return; }
+    var rec = { orig: e.label, head: parts[0], last: parts[parts.length-1] };
+    var key = rec.head.toLowerCase();
+    (groups[key] = groups[key] || []).push(rec);
+  });
+
+  Object.keys(groups).forEach(function(key){
+    groups[key].forEach(function(rec){
+      var k = 1;
+      while(k < rec.last.length){
+        var mine = rec.last.slice(0, k).toLowerCase();
+        var clash = groups[key].some(function(other){
+          return other !== rec && other.last.slice(0, k).toLowerCase() === mine;
+        });
+        if(!clash) break;
+        k++;
+      }
+      var shown = rec.last.slice(0, k);
+      var mark = k >= rec.last.length ? "" : (k === 1 ? "." : "…");
+      map[rec.orig] = rec.head + " " + shown + mark;
+    });
+  });
+
+  SHORTS = map;
+}
+
+function shortLabel(label){
+  return SHORTS[label] || label;
+}
+/* Two modes now: the Entry as typed, or a first name and enough of a surname to be
+   unambiguous. "Auto" and "Numbers only" were both removed from the control and may
+   still be sitting in a Teacher's saved preferences, so both are folded back in here
+   rather than left to produce a wheel of nothing. */
+function labelFor(entry, index, n){
+  return S.labelMode === "full" ? entry.label : shortLabel(entry.label);
+}
+
+/* ---- wheel ---------------------------------------------------------------- */
+var CX=500, CY=500, R=470, HUB=95, LABEL_R=452, LABEL_FLOOR=26;
+
+/* Pegs sit at PEG_R, which is the radius the whale's snout passes over: the snout
+   lands at 5.5% of the wheel box from the top, so 445 from the centre, and a peg
+   of radius 8 centred at 452 spans 444–460. The overlap is the point — the flapper
+   has to look like it is being caught by something. */
+var PEG_R = 452;
+
+function arcPath(a0, a1){
+  var r0 = (a0 - 90) * Math.PI / 180, r1 = (a1 - 90) * Math.PI / 180;
+  var x0 = CX + R*Math.cos(r0), y0 = CY + R*Math.sin(r0);
+  var x1 = CX + R*Math.cos(r1), y1 = CY + R*Math.sin(r1);
+  var large = (a1 - a0) > 180 ? 1 : 0;
+  return "M "+CX+" "+CY+" L "+x0.toFixed(2)+" "+y0.toFixed(2)+
+         " A "+R+" "+R+" 0 "+large+" 1 "+x1.toFixed(2)+" "+y1.toFixed(2)+" Z";
+}
+
+function renderWheel(){
+  rebuildShorts();
+  var rotor = $("rotor");
+  while(rotor.firstChild) rotor.removeChild(rotor.firstChild);
+
+  var live = liveEntries();
+  var n = live.length;
+
+  /* The hub is chrome for a wheel that has something on it. Over an empty wheel
+     it sat squarely on the middle of "Nothing in the water yet" and ate a word,
+     which made a routine state look like a rendering fault. */
+  $("hub").style.display = n === 0 ? "none" : "grid";
+
+  if(n === 0){
+    var t = document.createElementNS(NS,"text");
+    t.setAttribute("x",CX); t.setAttribute("y",CY-30);
+    t.setAttribute("text-anchor","middle");
+    t.setAttribute("font-family",'"Barlow Semi Condensed","Segoe UI",sans-serif');
+    t.setAttribute("font-size","54"); t.setAttribute("font-weight","600");
+    t.style.fill = "var(--ink-dim)";
+    t.textContent = S.entries.length ? "Everyone's surfaced" : "Nothing in the water yet";
+    rotor.appendChild(t);
+    warnCollisions([]); return;
+  }
+  if(n === 1){
+    var c = document.createElementNS(NS,"circle");
+    c.setAttribute("cx",CX); c.setAttribute("cy",CY); c.setAttribute("r",R);
+    c.setAttribute("fill",PALETTE[0]);
+    rotor.appendChild(c);
+  }
+
+  var a = 360 / n;
+  var midR = (LABEL_R + HUB) / 2;
+  /* How tall a label may be is the chord across its own wedge — except that the
+     formula degenerates exactly where it matters most. With one Entry left the wedge
+     is the whole circle, a/2 is 180°, sin(180°) is zero, and the last name in the
+     Round rendered at the 9px floor: the smallest text on the wheel at the moment the
+     room is most interested in it. Clamping the half-angle at 90° gives a full circle
+     the same room as a half one, which is the most the geometry can honestly offer. */
+  var heightCap = 2 * midR * Math.sin(Math.min(a / 2, 90) * Math.PI / 180) * 0.62;
+  var lengthCap = LABEL_R - HUB - 24;
+  var minSize = 999;
+  var shown = [];
+
+  for(var i=0;i<n;i++){
+    var color = PALETTE[i % PALETTE.length];
+    if(i === n-1 && n > 2 && color === PALETTE[0]) color = PALETTE[1 % PALETTE.length];
+
+    if(n > 1){
+      var p = document.createElementNS(NS,"path");
+      p.setAttribute("d", arcPath(i*a, (i+1)*a));
+      p.setAttribute("fill", color);
+      p.setAttribute("stroke","rgba(0,0,0,.18)");
+      p.setAttribute("stroke-width","2");
+      rotor.appendChild(p);
+    }
+
+    /* Shrink-to-fit, but only to a floor — past that, truncate. A 60-character
+       topic rendered at 8px is not a smaller label, it is no label. */
+    var text = labelFor(live[i], i, n);
+    var fam = '"Barlow Semi Condensed","Segoe UI",sans-serif';
+    var perPx = measure(text, "600", fam);
+    var size = Math.min(heightCap, 78, perPx > 0 ? lengthCap / perPx : 78);
+    if(size < LABEL_FLOOR){
+      size = Math.min(LABEL_FLOOR, heightCap);
+      var budget = lengthCap / size;
+      while(text.length > 2 && measure(text + "…", "600", fam) > budget){
+        text = text.slice(0, -1);
+      }
+      text = text.replace(/[\s,;:.-]+$/, "") + "…";
+    }
+    size = Math.max(size, 9);
+    if(size < minSize) minSize = size;
+    shown.push(text);
+
+    /* LABEL_R is a RADIUS, so the anchor is CX ± LABEL_R, not LABEL_R. And a
+       label whose wedge sits on the left half renders upside down at rotate(A):
+       flip it 180° and anchor from the other side so it still runs rim-to-hub
+       but reads left-to-right. */
+    var A = i*a + a/2 - 90;
+    var An = ((A % 360) + 360) % 360;
+    var flip = An > 90 && An < 270;
+
+    var g = document.createElementNS(NS,"text");
+    g.setAttribute("x", flip ? (CX - LABEL_R) : (CX + LABEL_R));
+    g.setAttribute("y", CY);
+    g.setAttribute("text-anchor", flip ? "start" : "end");
+    g.setAttribute("dominant-baseline","central");
+    g.setAttribute("font-family",fam);
+    g.setAttribute("font-weight","600");
+    g.setAttribute("font-size", size.toFixed(1));
+    g.setAttribute("fill", labelInkFor(color));
+    g.setAttribute("transform","rotate("+(flip ? A + 180 : A)+" "+CX+" "+CY+")");
+    g.textContent = text;
+    rotor.appendChild(g);
+  }
+
+  /* Pegs, like a game-show wheel: one on every slice border, riding with the
+     wheel, drawn last so they sit over the labels. They are what the whale is
+     flapping against — without something visible to catch it, the flapping reads
+     as an animation rather than as a mechanism. Two-tone for the same reason the
+     pointer is: a single-colour peg disappears into half the palette. */
+  for(var q=0;q<n;q++){
+    var pr = (q*a - 90) * Math.PI / 180;
+    var peg = document.createElementNS(NS,"circle");
+    peg.setAttribute("cx", (CX + PEG_R*Math.cos(pr)).toFixed(1));
+    peg.setAttribute("cy", (CY + PEG_R*Math.sin(pr)).toFixed(1));
+    peg.setAttribute("r", "8");
+    peg.setAttribute("class", "peg");
+    rotor.appendChild(peg);
+  }
+
+  warnCollisions(shown);
+  paintPointer();
+}
+
+/* The collision that matters is between the strings the room actually sees, not
+   between the entries the teacher typed. "Jean-Pierre Jabouille" and
+   "Jean-Pierre Jarier" are distinct entries that both read "Jean-Pierre J." */
+function warnCollisions(shown){
+  var dw = $("dupwarn");
+  var seen = {}, clashes = [];
+  shown.forEach(function(t){
+    var k = t.toLowerCase();
+    if(seen[k] === 1 && clashes.indexOf(t) === -1) clashes.push(t);
+    seen[k] = 1;
+  });
+  if(!clashes.length){ dw.hidden = true; return; }
+  dw.hidden = false;
+  dw.textContent = "The wheel shows " +
+    clashes.slice(0,3).map(function(c){ return "“" + c + "”"; }).join(", ") +
+    (clashes.length > 3 ? " and more" : "") +
+    (isClassKind()
+      ? " more than once. Nobody can tell who landed — tick Display full name, or rename one."
+      : " more than once. Nobody can tell which landed — change one of them.");
+}
+
+/* ---- pods ----------------------------------------------------------------- */
+function shuffled(arr){
+  var a = arr.slice();
+  for(var i=a.length-1;i>0;i--){
+    var j = Math.floor(Math.random()*(i+1));
+    var t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+
+/* ---- saved pods -----------------------------------------------------------
+   A division into Pods is a thing a Teacher arranged, often by hand, and losing
+   it because they clicked away is the kind of loss that stops people trusting an
+   app. So it belongs to the Group, not to the page: it is stored on the Group,
+   comes back when the Group does, and the only thing that destroys it asks first.
+
+   It rides on the same save() seam as the Entries, so ticket 019 wires it to the
+   Class's sheet tab in one place rather than hunting for the call sites. */
+/* Arranging Pods is saving them — a Teacher who drags four names into place and walks
+   to the board has already said what they meant, and a Save button there would be a
+   second thing to remember. The write is coalesced instead: one per pause, not one per
+   drag, so moving six names across a table costs one round trip rather than six. */
+var podWrite = null;
+function storePods(){
+  var g = currentGroup();
+  if(!g) return;
+  g.pods = S.pods.map(function(p){ return p.slice(); });
+  g.podBy = S.podBy;
+  g.podN = S.podN;
+
+  /* A Group with no tab yet has nowhere to put them. They are kept in memory and go
+     in with the first save of the Group itself. */
+  if(!g.saved) return;
+
+  clearTimeout(podWrite);
+  podWrite = setTimeout(function(){ pushPods(g); }, 1200);
+}
+
+function pushPods(g){
+  SAVES++;
+  google.script.run
+    .withSuccessHandler(function(res){
+      if(res && res.ok){ saveError = null; }
+      else { saveError = (res && res.error) || "The pods were not saved."; }
+      paintSave();
+    })
+    .withFailureHandler(function(err){
+      saveError = (err && err.message) ? err.message : "The pods were not saved.";
+      paintSave();
+    })
+    .savePodsToSheet({ groupId: g.id, pods: g.pods, podBy: g.podBy, podN: g.podN });
+}
+
+/* Shown once, when pods appear that the Teacher did not just make. It clears the
+   moment they change anything, because by then it is describing the past. */
+function showSavedNote(on){
+  $("savednote").hidden = !on;
+}
+
+/* Entering pod mode with nothing on screen and something on the Group: restore it
+   rather than presenting an empty grid beside a Group that plainly has pods. */
+function restorePods(){
+  var g = currentGroup();
+  if(!g || S.pods.length || !g.pods || !g.pods.length) return false;
+  S.pods = g.pods.map(function(p){ return p.slice(); });
+  S.podBy = g.podBy || S.podBy;
+  S.podN = g.podN || S.podN;
+  $("podby").value = S.podBy;
+  $("podn").value = S.podN;
+  S.selected = null;
+  return true;
+}
+
+function makePods(){
+  var pool = shuffled(presentEntries().map(function(e){ return e.label; }));
+  var n = pool.length;
+  if(n === 0){ S.pods = []; S.selected = null; renderPods(); return; }
+
+  var count;
+  if(S.podBy === "size"){
+    /* "Pods of 4" from 17 can't be exact. Round to the nearest whole number of
+       pods, then balance, so sizes land as near 4 as the class allows. */
+    count = Math.max(1, Math.round(n / Math.max(2, S.podN)));
+  } else {
+    count = Math.max(1, Math.min(S.podN, n));
+  }
+  count = Math.min(count, n);
+
+  var base = Math.floor(n / count), rem = n % count;
+  var out = [], k = 0;
+  for(var i=0;i<count;i++){
+    var take = base + (i < rem ? 1 : 0);
+    out.push(pool.slice(k, k + take));
+    k += take;
+  }
+  S.pods = out;
+  S.selected = null;
+  storePods();
+  showSavedNote(false);
+  renderPods();
+}
+
+/* Pods show "Jean-Pierre B." by default, because a pod grid is read across a room
+   and a shorter Entry is a larger one — the fit search below is spending pixels
+   on the longest name in the whole grid, so the longest name sets everyone's size.
+   The full Entry is still what is stored and what moves between pods; this is
+   display only.
+
+   An abbreviation that is not unique is worse than no abbreviation, so any Entry
+   whose short form collides with another in the Class keeps its full text. Only
+   the ones that clash pay, not the whole grid — and the Awkward text class has
+   four of them, which is why this is here rather than assumed away. */
+function podLabeller(){
+  if(S.podFull || !isClassKind()) return function(label){ return label; };
+  return shortLabel;
+}
+
+/* Pods are lettered, not numbered, so "Pod 3" can never be misheard as the three
+   people in it — the count sits beside the letter in parentheses instead, dimmed,
+   and the two never compete. Spreadsheet-style past Z, which a class would have
+   to be enormous to reach. */
+function podLetter(i){
+  var s = "", n = i + 1;
+  while(n > 0){ s = String.fromCharCode(65 + (n - 1) % 26) + s; n = Math.floor((n - 1) / 26); }
+  return s;
+}
+
+/* The button is the action it will actually perform next. */
+function paintPodButton(){
+  $("makepods").textContent = S.pods.length ? "Reshuffle" : "Make pods";
+}
+
+function renderPods(){
+  rebuildShorts();
+  var grid = $("podgrid");
+  while(grid.firstChild) grid.removeChild(grid.firstChild);
+  paintPodButton();
+
+  if(!S.pods.length){
+    var e = document.createElement("div");
+    e.className = "podempty";
+    e.textContent = presentEntries().length
+      ? "No pods yet — set a size and hit Make pods."
+      : "Nothing in the water yet.";
+    grid.appendChild(e);
+    $("podnote").textContent = "";
+    return;
+  }
+
+  var labelOf = podLabeller();
+
+  S.pods.forEach(function(members, pi){
+    var card = document.createElement("div");
+    card.className = "pod";
+    card.setAttribute("data-i", String(pi));
+
+    var h = document.createElement("h4");
+    h.textContent = "Pod " + podLetter(pi) + " ";
+    var cnt = document.createElement("span");
+    cnt.className = "podcount";
+    cnt.textContent = "(" + members.length + ")";
+    h.appendChild(cnt);
+    card.appendChild(h);
+
+    var ul = document.createElement("ul");
+    members.forEach(function(label, mi){
+      var li = document.createElement("li");
+      li.textContent = labelOf(label);
+      li.title = label;
+      li.setAttribute("data-pi", String(pi));
+      li.setAttribute("data-mi", String(mi));
+      if(S.selected && S.selected.pi === pi && S.selected.mi === mi) li.setAttribute("data-sel","1");
+      ul.appendChild(li);
+    });
+    card.appendChild(ul);
+    grid.appendChild(card);
+  });
+
+  var sizes = S.pods.map(function(p){ return p.length; });
+  var lo = Math.min.apply(null, sizes), hi = Math.max.apply(null, sizes);
+  $("podnote").textContent = S.pods.length + (S.pods.length === 1 ? " pod of " : " pods, ") +
+    (lo === hi ? lo + " each" : lo + "–" + hi + " each") +
+    (S.selected ? " · tap a pod to move the highlighted " + entryWord() : "");
+
+  fitPods();
+  markTargets();
+}
+
+/* Shrink pod entries until the whole grid fits without scrolling — a teacher
+   can't scroll a smartboard mid-lesson, so overflow is a failure, not a
+   fallback. */
+function fitPods(){
+  var grid = $("podgrid");
+  if(!S.pods.length) return;
+
+  /* Fit on BOTH axes. Height alone is not enough: an entry that overflows its
+     column just gets clipped, which does not grow scrollHeight, so a
+     height-only search happily returns a size where every entry reads "Vita…".
+
+     The width test measures the text rather than asking the element, because
+     once `text-overflow: ellipsis` is in play `scrollWidth` reports the clipped
+     width and the overflow it is meant to catch becomes invisible to it — which
+     is exactly how "Jean-Pierre B." came to be rendered as "Jean-Pierre…" at a
+     size the search had declared a fit. Canvas measurement has no such opinion. */
+  var fam = '"Barlow Semi Condensed","Segoe UI",sans-serif';
+  function fitsAt(px){
+    grid.style.setProperty("--pod-font", px + "px");
+    if(grid.scrollHeight > grid.clientHeight + 1) return false;
+    var lis = grid.querySelectorAll("li");
+    for(var j=0;j<lis.length;j++){
+      /* 6px of the li's own padding, and 2px of slack. The slack is not caution:
+         the search converges until the text needs exactly the width available,
+         and at that point the browser rounds up and ellipsizes a line the search
+         has just declared a fit. It cost an afternoon to find, because the panel
+         reports the size scaled to a 75" panel and the number on screen never
+         matched the number in the code. */
+      var avail = lis[j].clientWidth - 8;
+      if(measure(lis[j].textContent, "600", fam) * px > avail) return false;
+    }
+    return true;
+  }
+
+  var lo = 11, hi = 76, best = lo;
+  for(var i=0;i<16;i++){
+    var mid = (lo + hi) / 2;
+    if(fitsAt(mid)){ best = mid; lo = mid; }
+    else { hi = mid; }
+  }
+  grid.style.setProperty("--pod-font", best + "px");
+}
+
+function markTargets(){
+  var cards = document.querySelectorAll(".pod");
+  Array.prototype.forEach.call(cards, function(c){
+    if(S.selected && Number(c.getAttribute("data-i")) !== S.selected.pi) c.classList.add("target");
+    else c.classList.remove("target");
+  });
+}
+
+/* Two taps, never a drag: tap an entry, tap the pod it should be in. Drag is
+   the interaction most likely to betray you on a board, and this needs none. */
+$("podgrid").addEventListener("click", function(ev){
+  var li = ev.target.closest("li");
+  if(li){
+    var pi = Number(li.getAttribute("data-pi")), mi = Number(li.getAttribute("data-mi"));
+    if(S.selected && S.selected.pi === pi && S.selected.mi === mi) S.selected = null;
+    else S.selected = { pi:pi, mi:mi };
+    renderPods();
+    return;
+  }
+  var card = ev.target.closest(".pod");
+  if(card && S.selected){
+    var to = Number(card.getAttribute("data-i"));
+    if(to !== S.selected.pi){
+      var moved = S.pods[S.selected.pi].splice(S.selected.mi, 1)[0];
+      S.pods[to].push(moved);
+      S.selected = null;
+      storePods();
+      showSavedNote(false);
+      renderPods();
+    }
+  }
+});
+
+/* ---- entry list ----------------------------------------------------------- */
+function renderList(){
+  var list = $("list");
+  while(list.firstChild) list.removeChild(list.firstChild);
+
+  if(!S.entries.length){
+    var none = document.createElement("div");
+    none.className = "empty";
+    none.textContent = GROUPS.length
+      ? "This group has no entries yet. Type them below — one per line."
+      : "No groups arrived with the page.";
+    list.appendChild(none);
+    $("livecount").textContent = "0";
+    paintReset();
+    fitDrawer();
+    return;
+  }
+
+  S.entries.forEach(function(e){
+    var row = document.createElement("div");
+    row.className = "row";
+    row.setAttribute("data-absent", e.absent ? "1" : "0");
+    row.setAttribute("data-picked", e.picked > 0 ? "1" : "0");
+
+    /* No index column. The numbers counted rows rather than meaning anything —
+       an Entry's position in the list is not a fact about it — and dropping them
+       puts the names on the same left edge as the heading above them. */
+    var name = document.createElement("span");
+    name.className = "name"; name.textContent = e.label; name.title = e.label;
+    row.appendChild(name);
+
+    if(e.picked > 0){
+      var t = document.createElement("span");
+      t.className = "tally"; t.textContent = e.picked > 1 ? ("×" + e.picked) : "✓";
+      row.appendChild(t);
+    }
+
+    var btn = document.createElement("button");
+    btn.className = "rowbtn";
+    /* "Out" was ambiguous next to a wheel where names also go out by being
+       picked. This one is only ever an Absence. */
+    btn.textContent = e.absent ? "Back" : "Mark abs";
+    btn.setAttribute("aria-label", (e.absent ? "Bring back " : "Mark absent ") + e.label);
+    btn.addEventListener("click", function(){ e.absent = !e.absent; save(); renderAll(); });
+    row.appendChild(btn);
+
+    list.appendChild(row);
+  });
+
+  $("livecount").textContent = liveEntries().length;
+  paintReset();
+  fitDrawer();
+}
+
+/* ---- the drawer's width ---------------------------------------------------
+   Sized to what it actually has to show, capped at the 330px it used to be fixed
+   at: a class of six short names should not reserve a column built for
+   "Jean-Pierre Beltoise". The floor is whichever is wider — the longest Entry in
+   the class, or the settings dropdowns showing their longest option — so nothing
+   the drawer owns is ever clipped by its own width.
+
+   Measured with canvas rather than read off the DOM, because the answer is wanted
+   before the layout exists: asking the elements how wide they would like to be
+   means laying them out at the current width first, which is the width being
+   decided. */
+var DRAWER_MAX = 330, DRAWER_MIN = 170;
+
+function fitDrawer(){
+  var rowFam = '"Barlow Semi Condensed","Segoe UI",sans-serif';
+  var uiFam = '"Barlow","Segoe UI",sans-serif';
+
+  /* A row is name, gap, tick, gap, button. The button and the scrollbar are
+     measured rather than guessed, because both change — the button is wider since
+     it started saying "Mark abs", and it is not there at all on a custom group,
+     where its width should not be reserved. Only the paddings are constants, and
+     only because they are in this file's own stylesheet a few lines away. */
+  var list = $("list");
+  var row = list.querySelector(".row");
+  var btn = row ? row.querySelector(".rowbtn") : null;
+  var btnW = btn ? btn.getBoundingClientRect().width : 0;
+  var scrollbar = Math.max(0, list.offsetWidth - list.clientWidth);
+
+  var longest = 0;
+  S.entries.forEach(function(e){
+    var w = measure(e.label, "500", rowFam) * 17;
+    if(w > longest) longest = w;
+  });
+  /* 14 list padding + 16 row padding + 8 gap + 24 tick + 8 gap. The tick is
+     reserved even before anything is picked: 24px of width that is sometimes
+     unused beats the sidebar jumping wider on the first spin of the lesson. */
+  var byName = longest + 14 + 16 + 8 + 24 + 8 + btnW + scrollbar;
+
+  /* The settings no longer hide their widest state behind a closed dropdown: the
+     checkbox label and the three slider stops are all on screen at once, so the
+     width they need is simply the wider of the two rows. */
+  var byCheck = Math.max(
+    measure("Display full name", "700", uiFam),
+    measure("Remove names once picked", "700", uiFam)
+  ) * 12 + 16 + 9 + 30;
+  var byTicks = (measure("2.5 s", "600", uiFam) + measure("4.5 s", "600", uiFam) +
+                 measure("7 s", "600", uiFam)) * 10.5 + 24 + 30;
+  var bySetting = Math.max(byCheck, byTicks);
+
+  /* The two widest fixed strings the drawer carries. */
+  var byChrome = Math.max(
+    measure("Reset previously picked", "600", uiFam) * 12 + 20 + 30,
+    measure("Use these entries", "700", uiFam) * 13.5 + 16 + 30
+  );
+
+  var want = Math.ceil(Math.max(byName, bySetting, byChrome));
+  document.documentElement.style.setProperty(
+    "--drawer", Math.min(DRAWER_MAX, Math.max(DRAWER_MIN, want)) + "px");
+}
+
+/* The Round's only visible state is the ticks beside picked Entries, so its only
+   control appears with them and leaves with them. */
+function paintReset(){
+  var any = S.entries.some(function(e){ return e.picked > 0; });
+  $("resetpicked").hidden = !any;
+}
+
+function renderAll(){ renderList(); renderWheel(); renderPods(); paintRound(); }
+
+/* ---- the end of a Round ---------------------------------------------------
+   A Round is over when every Entry that could have been picked has been. The wheel
+   is allowed to shrink all the way down to one wedge on the way there, which is
+   honest — with one name left there is genuinely one name left, and pretending
+   otherwise by keeping faded wedges on the rim would be decoration.
+
+   What is not acceptable is the state after that: liveEntries() empty, and a Spin
+   button that does nothing at all with no explanation. So that state gets a screen.
+
+   Two conditions deliberately excluded. An empty Group is not a finished Round — it
+   is a Group nobody has typed into yet, and telling a Teacher everyone has had a
+   turn would be nonsense. And a Group whose Entries are all marked absent is not a
+   finished Round either: nobody had a turn, they are simply all away. Absence and
+   Picked stay two concepts here as everywhere else (ticket 004). */
+function roundIsDone(){
+  if(S.mode !== "single") return false;
+  if(S.elim !== "remove") return false;
+  if(!presentEntries().length) return false;
+  return liveEntries().length === 0;
+}
+
+function paintRound(){
+  var done = roundIsDone();
+  document.body.setAttribute("data-round", done ? "done" : "live");
+  $("roundend").hidden = !done;
+  if(done){
+    $("roundword").textContent = isClassKind()
+      ? "Everyone has had a turn."
+      : "Every item has come up.";
+  }
+  $("hint").textContent = done
+    ? "Space starts a new round · B hides the chrome · F11 fills the board"
+    : "Space to spin · B hides the chrome · F11 fills the board · Esc closes the result";
+}
+
+/* ---- sound ---------------------------------------------------------------- */
+var actx = null;
+
+/* The resume() matters more than it looks, and it is this change's doing. While
+   sound was off by default the context could only ever be created inside the
+   Sound button's own click handler, which is as clean a user gesture as exists.
+   On by default, the first context is built inside a requestAnimationFrame
+   callback part-way through a spin — outside the gesture's call stack — and a
+   browser may hand back a suspended one. A suspended context throws nothing and
+   plays nothing: the wheel would spin in silence with the button reading "Sound
+   on", which is the failure a Teacher cannot diagnose and would report as the
+   sound being broken. */
+function audio(){
+  if(!S.sound) return null;
+  if(!actx){ try{ actx = new (window.AudioContext || window.webkitAudioContext)(); }catch(e){ return null; } }
+  if(actx.state === "suspended"){ try{ actx.resume(); }catch(e){} }
+  return actx;
+}
+
+/* One place the button learns what S.sound is, used by boot and by the click, so
+   the icon and the label cannot drift from the state they describe. */
+function syncSoundBtn(){
+  var b = $("soundbtn"), lbl = S.sound ? "Sound on" : "Sound off";
+  b.setAttribute("aria-pressed", S.sound ? "true" : "false");
+  b.setAttribute("aria-label", lbl);
+  b.setAttribute("title", lbl);
+}
+function tick(){
+  var c = audio(); if(!c) return;
+  var o = c.createOscillator(), g = c.createGain();
+  o.type = "square"; o.frequency.value = 1150;
+  g.gain.setValueAtTime(0.05, c.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + 0.035);
+  o.connect(g); g.connect(c.destination);
+  o.start(); o.stop(c.currentTime + 0.04);
+}
+function fanfare(){
+  var c = audio(); if(!c) return;
+  [0, 0.09, 0.18].forEach(function(d, i){
+    var o = c.createOscillator(), g = c.createGain();
+    o.type = "triangle"; o.frequency.value = [523.25, 659.25, 783.99][i];
+    g.gain.setValueAtTime(0.0001, c.currentTime + d);
+    g.gain.exponentialRampToValueAtTime(0.16, c.currentTime + d + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + d + 0.34);
+    o.connect(g); g.connect(c.destination);
+    o.start(c.currentTime + d); o.stop(c.currentTime + d + 0.36);
+  });
+}
+
+/* ---- spin ----------------------------------------------------------------- */
+var angle = 0;
+var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---- the flapper ----------------------------------------------------------
+   The whale hangs over the rim like a game-show flapper and is driven by the
+   pegs, not by a decaying animation. Two things this gets right that the first
+   version did not:
+
+   The wheel turns clockwise, which at the TOP of the circle means moving to the
+   right — so the peg drags the snout right. A CSS rotate of a POSITIVE angle
+   swings a point below the pivot to the LEFT, so the sign has to be negative.
+   The old code flapped the whale into the oncoming wheel.
+
+   And the deflection follows the wheel's position rather than the clock, so that
+   stopping mid-swing leaves the whale wherever the peg left it — the
+   resting-against-a-peg look, for free, rather than as a special case.
+
+   It only moves while a peg is actually against it. CONTACT_DEG is the arc over
+   which a peg is touching the snout, measured in degrees of wheel rotation and
+   NOT as a fraction of a slice: the contact is between two physical objects, so
+   it is the same few degrees whether the wheel is cut into six pieces or
+   twenty-six. Outside that arc the whale hangs straight down. Driving it off the
+   fraction instead had it drifting away from centre the instant the last peg
+   cleared, which looked like the whale was avoiding the wheel rather than being
+   shoved by it. */
+var MAX_FLAP = 17;
+
+/* How much wheel rotation a peg spends touching the whale, and it is derived
+   rather than picked: a peg of radius 8 centred at 452 against a snout perhaps 5
+   units wide, at that radius, subtends about (8 + 5) / 450 radians — call it 1.7°,
+   rounded up to 2.4° so the flick is visible at all.
+
+   It was 7° before, which sounds small and is not: seven degrees of a rim that
+   renders 500px across is fifty-odd pixels of arc, so the whale set off while the
+   peg was still most of its own body-length away. The number has to be the size
+   of the objects, not the size of a slice. */
+var CONTACT_DEG = 2.4;
+
+function flapAt(deg){
+  var n = liveEntries().length;
+  if(n < 2) return 0;
+  var a = 360 / n;
+  var contact = Math.min(CONTACT_DEG, a * 0.6);
+  var untilPeg = a - (((deg % a) + a) % a);   /* degrees until the next peg arrives */
+  if(untilPeg > contact) return 0;            /* nothing touching it: hanging straight */
+  var k = 1 - untilPeg / contact;             /* 0 at first touch, 1 as it lets go */
+  return -MAX_FLAP * Math.pow(k, 0.9);
+}
+
+/* How long the whale takes to fall back to vertical once a peg lets go. This is
+   the whole difference between a spinning wheel and a stopped one, and it is a
+   TIME rather than a distance on purpose:
+
+   While the wheel is quick the next peg arrives before the fall finishes, so the
+   whale never gets back to vertical — it rides over, held up, the way a real
+   flapper does. As the wheel slows the gaps grow past this, the fall completes,
+   and the flicks separate into distinct ticks. Nothing switches modes; the same
+   number produces both because the pegs arrive further apart. */
+var SWING_MS = 260;
+var flapHitAt = -1e9;
+var spinFlap = 0;
+
+/* A peg throws the whale instantly and it falls back slowly, which is the way
+   round a flapper actually works — the rise is the peg, the fall is gravity. */
+function flapDecay(now){
+  var k = Math.min(1, (now - flapHitAt) / SWING_MS);
+  return -MAX_FLAP * Math.pow(1 - k, 1.6);
+}
+
+function paintPointer(){
+  var p = $("pointer");
+  if(!p) return;
+  /* Spinning, the whale is wherever the last peg left it and however far it has
+     fallen since. Stopped, it is simply where the pegs hold it — which is how it
+     comes to rest leaning on one. */
+  var deg = S.spinning ? spinFlap : flapAt(angle);
+  p.style.transform = "translateX(-50%) rotate(" + deg.toFixed(2) + "deg)";
+}
+
+function spin(){
+  if(S.spinning || S.mode !== "single") return;
+  closeReveal();
+  var live = liveEntries();
+  if(live.length === 0) return;
+
+  S.spinning = true;
+  $("spinbtn").disabled = true;
+
+  var n = live.length, a = 360 / n;
+  var k = Math.floor(Math.random() * n);
+  S.current = live[k];
+  S.currentShown = labelFor(live[k], k, n);
+
+  var jitter = (Math.random() - 0.5) * a * 0.7;
+  var turns = 4 + Math.floor(Math.random() * 3);
+  var target = angle + turns*360 + (360 - ((angle % 360) + k*a + a/2 + jitter) % 360) % 360 + 360;
+
+  var start = angle, delta = target - start;
+  var dur = reduced ? 700 : S.spinMs;
+  var t0 = performance.now();
+  var rotor = $("rotor");
+
+  /* One event, two effects. A peg passing the snout is the thing that makes the
+     sound AND the thing that throws the whale, so both come off the same count
+     rather than off two expressions that could drift apart. Counting crossings
+     also survives a fast frame: at speed the wheel can cross a whole slice
+     between frames, and sampling "is a peg near the snout right now" would miss
+     most of them. */
+  var lastPeg = Math.floor(angle / a);
+  flapHitAt = -1e9;
+  spinFlap = 0;
+
+  function frame(now){
+    var t = Math.min((now - t0) / dur, 1);
+    var eased = 1 - Math.pow(1 - t, 3.6);
+    angle = start + delta * eased;
+    rotor.style.transform = "rotate(" + angle + "deg)";
+
+    var peg = Math.floor(angle / a);
+    if(peg !== lastPeg){
+      lastPeg = peg;
+      flapHitAt = now;
+      if(t < 0.985) tick();
+    }
+    spinFlap = flapDecay(now);
+    paintPointer();
+
+    if(t < 1){ requestAnimationFrame(frame); }
+    else{
+      angle = angle % 360;
+      rotor.style.transform = "rotate(" + angle + "deg)";
+      /* Stopped before the last paint, so the whale settles where the pegs hold
+         it rather than freezing part-way through a fall. */
+      S.spinning = false;
+      paintPointer();
+      $("spinbtn").disabled = false;
+      land();
+    }
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ---- reveal --------------------------------------------------------------- */
+/* Must run with the overlay laid out — a hidden element measures as zero and the
+   search would happily return the cap for a 60-character sentence. */
+function fitReveal(text){
+  var el = $("revealName");
+  el.textContent = text;
+  /* Measured against the stage the banner spans, not the window: the banner is a
+     band across the wheel, so the name gets the stage's width and about a fifth
+     of its height. The wheel has to stay visible above and below. */
+  var st = document.querySelector(".stage").getBoundingClientRect();
+  var maxW = st.width * 0.94;
+  var maxH = st.height * 0.20;
+  var lo = 20, hi = Math.min(maxH, 300), best = lo;
+  for(var i=0;i<18;i++){
+    var mid = (lo + hi) / 2;
+    el.style.fontSize = mid + "px";
+    if(el.scrollWidth <= maxW && el.scrollHeight <= maxH){ best = mid; lo = mid; }
+    else { hi = mid; }
+  }
+  el.style.fontSize = best + "px";
+}
+
+/* The banner says what the wheel said. A room that just read "Sébastien Bu…" on
+   the wedge should see the same string confirmed, not a different one — the
+   abbreviation is already unique within the Class, so nothing is lost by it.
+
+   The exception is Numbers only, where the wedge says "7": a number answers
+   "which wedge", not "who", and the banner's whole job is the second question. */
+function revealText(){
+  if(!S.current) return "";
+  return S.currentShown || S.current.label;
+}
+
+function land(){
+  var e = S.current;
+  if(!e) return;
+  e.picked++;
+  save();
+  paintEyebrow();
+  $("revealMeta").textContent = "Space to spin again · click away to close";
+  $("reveal").hidden = false;
+  fitReveal(revealText());
+  fanfare();
+  renderList();
+  /* The wheel is deliberately NOT redrawn here. Picking removes an Entry, which
+     re-cuts the wheel into one fewer slice — and doing that behind the banner
+     moved the pegs under the whale, so it lurched off centre with nothing
+     touching it. Leaving the wheel as it stopped keeps the whale resting where
+     the peg left it, and lets the room see which slice actually won while the
+     name is up. It catches up when the banner goes. */
+}
+function closeReveal(){
+  if($("reveal").hidden) return;
+  $("reveal").hidden = true;
+  renderWheel();
+}
+
+/* Click anywhere that is not the banner and it goes away. The Spin button is one
+   of those places, and that is the point: hitting Spin dismisses the result and
+   starts the next one in a single tap, which is what a teacher does with it. */
+document.addEventListener("click", function(ev){
+  if($("reveal").hidden) return;
+  if(ev.target.closest && ev.target.closest(".reveal-band")) return;
+  closeReveal();
+});
+
+/* ---- modes ---------------------------------------------------------------- */
+function setMode(m){
+  S.mode = m;
+  document.body.setAttribute("data-mode", m);
+  showSavedNote(m === "pods" && restorePods());
+  Array.prototype.forEach.call($("modeseg").querySelectorAll("button"), function(b){
+    b.setAttribute("aria-pressed", b.getAttribute("data-mode") === m ? "true" : "false");
+  });
+  renderWheel();
+  renderPods();
+}
+
+/* Board mode hides this page's own chrome and nothing else. It does NOT ask for
+   the screen: ticket 002 settled that the Fullscreen API is gated by Permissions
+   Policy with a default allowlist of 'self', and this document is inside a
+   cross-origin frame. F11 or a managed-Chrome window shortcut is what fills the
+   board — user-agent behaviour the sandbox cannot touch — and under F11 no
+   fullscreenchange fires and fullscreenElement stays null, so nothing here is
+   allowed to key layout off either. */
+function setBoard(on){
+  document.body.setAttribute("data-project", on ? "1" : "0");
+  $("projbtn").setAttribute("aria-pressed", on ? "true" : "false");
+  setTimeout(function(){ renderWheel(); renderPods(); }, 60);
+}
+
+/* ---- classes --------------------------------------------------------------
+   Every Class the Teacher has arrived with the page. Switching between them is
+   an array lookup — this is the load contract doing its job, and the counter in
+   the corner is what proves it. */
+function currentGroup(){
+  if(S.groupId == null) return null;
+  return GROUPS.filter(function(k){ return String(k.id) === String(S.groupId); })[0] || null;
+}
+
+/* Absence and Picked are per-lesson and deliberately not carried between
+   classes: switching away and back starts the lesson clean. */
+function selectGroup(id){
+  S.groupId = id;
+  var k = currentGroup();
+  S.entries = (k ? k.entries : []).map(function(l){
+    return { id:nextId++, label:l, absent:false, picked:0 };
+  });
+  S.pods = []; S.selected = null;
+  $("pastebox").value = S.entries.map(function(e){ return e.label; }).join("\n");
+  renderGroupPicker();
+  showSavedNote(S.mode === "pods" && restorePods());
+  renderAll();
+  nameError = null;
+  paintName();
+  paintSave();
+  renderSessions();
+  $("sname").value = "";
+  $("serr").hidden = true;
+}
+
+/* The menu is divided by kind, and each division carries its own way to add to
+   itself. That is what makes choosing a kind free: a Teacher picks the section
+   they were already looking in rather than answering a question about types. */
+function renderGroupPicker(){
+  var sel = $("groupsel");
+  while(sel.firstChild) sel.removeChild(sel.firstChild);
+  sel.disabled = false;
+
+  [["class", "Classes", "＋ New class…"],
+   ["custom", "Custom", "＋ New custom group…"]].forEach(function(spec){
+    var band = document.createElement("optgroup");
+    band.label = spec[1];
+    GROUPS.filter(function(g){
+      return spec[0] === "custom" ? g.kind === "custom" : g.kind !== "custom";
+    }).forEach(function(g){
+      var op = document.createElement("option");
+      op.value = String(g.id);
+      op.textContent = g.name + " (" + g.entries.length + ")";
+      if(String(g.id) === String(S.groupId)) op.selected = true;
+      band.appendChild(op);
+    });
+    var add = document.createElement("option");
+    add.value = "__new:" + spec[0];
+    add.textContent = spec[2];
+    band.appendChild(add);
+    sel.appendChild(band);
+  });
+
+  var g = currentGroup();
+  $("groupname").value = g ? g.name : "";
+  $("groupname").disabled = !g;
+  $("delgroup").hidden = !g;
+  disarmDelete();
+  paintKind();
+}
+
+/* What a Group's kind costs it. Marking an Absence and shortening a surname are
+   both claims about people, so a custom group is not offered either — and the
+   wheel-label choice loses the option that only makes sense for names. */
+function paintKind(){
+  var cls = isClassKind();
+  document.body.setAttribute("data-kind", cls ? "class" : "custom");
+  $("headword").textContent = cls ? "In this class" : "In this custom group";
+  /* "Names" is a claim about what the Entries are. On a custom group they are
+     items, and the rule itself is unchanged. */
+  $("usebtn").textContent = cls ? "Save class" : "Save group";
+  $("elimword").textContent = cls
+    ? "Picked names come off the wheel"
+    : "Picked items come off the wheel";
+  $("elimlabel").textContent = cls
+    ? "Remove names once picked"
+    : "Remove items once picked";
+
+  /* Abbreviating a topic is nonsense, so a custom group has no choice to offer: the
+     row is hidden by the stylesheet and the wheel shows the Entry as typed. The
+     Teacher's own preference is left alone rather than overwritten, so switching
+     back to a Class finds it as they left it. */
+  $("fullname").checked = cls ? (S.labelMode === "full") : true;
+}
+
+$("groupsel").addEventListener("change", function(){
+  var want = this.value;
+  var go = function(){
+    if(want.indexOf("__new:") === 0){ newGroup(want.slice(6)); return; }
+    selectGroup(want);
+  };
+  if(!isDirty()){ go(); return; }
+  /* Put the select back while the question is open, so the sidebar keeps showing
+     the Group whose changes are being asked about. */
+  renderGroupPicker();
+  ask("You have unsaved changes in " + (currentGroup() ? currentGroup().name : "this group") +
+      ". Is this " + kindWord() + " FINished, or are these changes just ambergris?",
+      "FIN|ished — save them", "Just ambergris — discard",
+      function(){ saveGroup(go); },
+      function(){ selectGroup(S.groupId); go(); });
+});
+
+/* Ids here are made up; real Classes are identified by their sheet tab's
+   permanent getSheetId() (ticket 006), which is why this is a number and why
+   nothing anywhere keys off the name. */
+var nextGroupId = 2000001;
+
+function newGroup(kind){
+  var g = {
+    id: nextGroupId++,
+    kind: kind === "custom" ? "custom" : "class",
+    name: kind === "custom" ? "New group" : "New class",
+    entries: [],
+    /* Not in the sheet yet, and it does not get a tab until it is saved — so a
+       "New class" a Teacher opens and abandons leaves nothing behind. */
+    saved: false,
+    savedName: null,
+    sessions: []
+  };
+  GROUPS.push(g);
+  selectGroup(g.id);
+  $("groupname").focus();
+  $("groupname").select();
+}
+
+$("groupname").addEventListener("input", function(){
+  var k = currentGroup();
+  if(!k) return;
+  k.name = this.value;
+  /* Repainting the picker would steal focus mid-word, so only the one option
+     that is wrong gets fixed. */
+  var opt = $("groupsel").options[$("groupsel").selectedIndex];
+  if(opt) opt.textContent = (k.name || "Untitled") + " (" + k.entries.length + ")";
+  paintName();
+  paintSave();
+});
+
+/* Asks once, in place. A second click inside four seconds does it; anything else
+   calls it off. */
+var delTimer = null;
+function disarmDelete(){
+  clearTimeout(delTimer);
+  var b = $("delgroup");
+  b.setAttribute("data-arm", "0");
+  b.textContent = "Delete this group";
+}
+$("delgroup").addEventListener("click", function(){
+  if(this.getAttribute("data-arm") !== "1"){
+    this.setAttribute("data-arm", "1");
+    this.textContent = "Delete — tap again";
+    delTimer = setTimeout(disarmDelete, 4000);
+    return;
+  }
+  var k = currentGroup();
+  if(!k) return;
+  disarmDelete();
+
+  var drop = function(){
+    GROUPS = GROUPS.filter(function(x){ return x !== k; });
+    if(!GROUPS.length){ newGroup(k.kind); return; }
+    selectGroup(GROUPS[0].id);
+  };
+
+  /* A Group that was never saved has no tab, so there is nothing to ask the server
+     about and nothing that could fail. */
+  if(!k.saved){ drop(); return; }
+  pushDelete(k, drop);
+});
+
+/* ---- sessions -------------------------------------------------------------
+   A Session is a frozen snapshot: this Group's Entries and Pods, under a name. It is
+   allowed to drift from the Class and nothing reconciles the two — a Session saved in
+   September may hold a child who left in November, and that is the point. Quietly
+   updating it would make it not a snapshot.
+
+   Saving happens only when asked, unlike Entries and Pods. Loading REPLACES what is
+   on screen, behind a question, because a merge is where inconsistency would come
+   from and there is nowhere else it could enter. */
+
+function renderSessions(){
+  var g = currentGroup();
+  var box = $("slist");
+  while(box.firstChild) box.removeChild(box.firstChild);
+
+  $("sessions").hidden = !g;
+  if(!g) return;
+
+  (g.sessions || []).forEach(function(sn){
+    var row = document.createElement("div");
+    row.className = "sitem";
+
+    var go = document.createElement("button");
+    go.className = "go";
+    go.textContent = sn.name + " ";
+    var sub = document.createElement("small");
+    sub.textContent = sn.broken ? "(unreadable)" : "· " + (sn.entries || []).length +
+      ((sn.pods && sn.pods.length) ? " · " + sn.pods.length + " pods" : "");
+    go.appendChild(sub);
+    go.title = "Load " + sn.name;
+    go.addEventListener("click", function(){ askLoadSession(g, sn); });
+
+    var kill = document.createElement("button");
+    kill.className = "kill";
+    kill.textContent = "\u00d7";
+    kill.setAttribute("aria-label", "Delete session " + sn.name);
+    kill.addEventListener("click", function(){ askDeleteSession(g, sn); });
+
+    row.appendChild(go);
+    row.appendChild(kill);
+    box.appendChild(row);
+  });
+}
+
+function askLoadSession(g, sn){
+  if(sn.broken){
+    $("serr").textContent = "That session's data could not be read. Its name is still in your spreadsheet.";
+    $("serr").hidden = false;
+    return;
+  }
+  ask("Loading \u201c" + sn.name + "\u201d replaces what is on the wheel now with what was " +
+      "saved under that name. Anything you have not saved goes.",
+      "Load it", "Leave it alone",
+      function(){ loadSession(g, sn); });
+}
+
+function loadSession(g, sn){
+  setEntries((sn.entries || []).slice());
+  S.pods = (sn.pods || []).map(function(p){ return p.slice(); });
+  S.podBy = sn.podBy || S.podBy;
+  S.podN = sn.podN || S.podN;
+  S.selected = null;
+  $("podby").value = S.podBy;
+  $("podn").value = S.podN;
+  $("pastebox").value = S.entries.map(function(e){ return e.label; }).join("\n");
+  if(S.pods.length) storePods();
+  showSavedNote(false);
+  renderAll();
+  paintSave();
+}
+
+function askDeleteSession(g, sn){
+  ask("Delete the session \u201c" + sn.name + "\u201d? The " + kindWord() +
+      " itself is not touched.",
+      "Delete it", "Keep it",
+      function(){ pushDeleteSession(g, sn); });
+}
+
+function sessionProblem(name, g){
+  name = String(name || "").trim();
+  if(!name) return "Give the session a name.";
+  if(name.length > 120) return "That session name is too long.";
+  if(!g.saved) return "Save the " + kindWord() + " first — a session needs somewhere to live.";
+  return "";
+}
+
+$("ssave").addEventListener("click", function(){
+  var g = currentGroup();
+  if(!g) return;
+  var name = $("sname").value.trim();
+
+  var problem = sessionProblem(name, g);
+  if(problem){
+    $("serr").textContent = problem;
+    $("serr").hidden = false;
+    $("sname").focus();
+    return;
+  }
+  $("serr").hidden = true;
+
+  var existing = (g.sessions || []).filter(function(x){
+    return x.name.toLowerCase() === name.toLowerCase();
+  })[0];
+
+  /* Saving over a name is how a Session is updated — the glossary says so — but it is
+     still a Session being thrown away, so it is asked about rather than assumed. */
+  if(existing){
+    ask("There is already a session called \u201c" + existing.name + "\u201d. Saving now " +
+        "replaces it with what is on the wheel.",
+        "Replace it", "Keep the old one",
+        function(){ pushSession(g, name); });
+    return;
+  }
+  pushSession(g, name);
+});
+
+$("sname").addEventListener("input", function(){ $("serr").hidden = true; });
+
+function pushSession(g, name){
+  SAVES++;
+  google.script.run
+    .withSuccessHandler(function(res){
+      if(!res || !res.ok){
+        $("serr").textContent = (res && res.error) || "The session was not saved.";
+        $("serr").hidden = false;
+        return;
+      }
+      saveError = null;
+      g.sessions = (g.sessions || []).filter(function(x){
+        return x.name.toLowerCase() !== res.session.name.toLowerCase();
+      });
+      g.sessions.push(res.session);
+      $("sname").value = "";
+      renderSessions();
+      paintSave();
+    })
+    .withFailureHandler(function(err){
+      $("serr").textContent = (err && err.message) ? err.message : "The session was not saved.";
+      $("serr").hidden = false;
+    })
+    .saveSessionToSheet({
+      groupId: g.id,
+      name: name,
+      entries: S.entries.map(function(e){ return e.label; }),
+      pods: S.pods.map(function(p){ return p.slice(); }),
+      podBy: S.podBy,
+      podN: S.podN
+    });
+}
+
+function pushDeleteSession(g, sn){
+  SAVES++;
+  g.sessions = (g.sessions || []).filter(function(x){ return x !== sn; });
+  renderSessions();
+  google.script.run
+    .withSuccessHandler(function(res){
+      if(res && res.ok) return;
+      saveError = (res && res.error) || "That session was not deleted.";
+      paintSave();
+    })
+    .withFailureHandler(function(err){
+      saveError = (err && err.message) ? err.message : "That session was not deleted.";
+      paintSave();
+    })
+    .deleteSessionFromSheet({ groupId: g.id, name: sn.name });
+}
+
+/* ---- wiring --------------------------------------------------------------- */
+$("modeseg").addEventListener("click", function(ev){
+  var b = ev.target.closest("button"); if(!b) return;
+  setMode(b.getAttribute("data-mode"));
+});
+
+$("spinbtn").addEventListener("click", spin);
+$("absentbtn").addEventListener("click", function(){
+  if(S.current){ S.current.absent = true; S.current.picked = Math.max(0, S.current.picked - 1); }
+  save(); renderAll(); closeReveal(); setTimeout(spin, 90);
+});
+
+/* The elimination rule reads as a statement of what is happening rather than as
+   a control to be decoded, and tapping it flips it. It sits on the result screen
+   because that is where a teacher is standing when the question comes up — "does
+   Niki go back in?" — not in a settings drawer they opened once in September. */
+function paintElim(){
+  var on = S.elim === "remove";
+  $("elimbtn").setAttribute("aria-pressed", on ? "true" : "false");
+  $("elimbox").checked = on;
+}
+function paintEyebrow(){
+  $("revealEyebrow").textContent = S.elim === "remove"
+    ? "Surfaced (" + liveEntries().length + " left)"
+    : "Surfaced";
+}
+function setElim(on){
+  S.elim = on ? "remove" : "keep";
+  paintElim();
+  savePrefs();
+  renderAll();
+  if(!$("reveal").hidden) paintEyebrow();
+}
+$("elimbtn").addEventListener("click", function(){ setElim(S.elim !== "remove"); });
+$("elimbox").addEventListener("change", function(){ setElim(this.checked); });
+/* Ends the Round: every Entry is eligible again. Absences are untouched — they
+   expire with the day, not with the Round, and collapsing the two is the mistake
+   the model exists to avoid. */
+/* Ends the Round from the drawer, where a Teacher goes looking for it mid-lesson. */
+function resetRound(){
+  S.entries.forEach(function(e){ e.picked = 0; });
+  renderAll();
+}
+$("resetpicked").addEventListener("click", resetRound);
+
+/* And from the wheel, where they are standing when the Round actually ends. */
+$("roundreset").addEventListener("click", resetRound);
+
+$("fullname").addEventListener("change", function(){
+  S.labelMode = this.checked ? "full" : "short"; savePrefs(); renderWheel();
+});
+$("spinms").addEventListener("input", function(){
+  S.spinMs = SPIN_STOPS[parseInt(this.value,10)] || 4500; savePrefs();
+});
+
+$("podby").addEventListener("change", function(){
+  S.podBy = this.value;
+  S.podN = 4; $("podn").value = 4;
+});
+$("podn").addEventListener("change", function(){
+  var v = parseInt(this.value,10);
+  S.podN = isNaN(v) ? 4 : Math.max(2, Math.min(12, v));
+  this.value = S.podN;
+});
+$("makepods").addEventListener("click", function(){
+  var g = currentGroup();
+  /* Reshuffling over a saved arrangement is the one destructive thing in pod
+     mode, and it is one tap from the thing a Teacher presses all lesson. */
+  if(g && g.pods && g.pods.length && S.pods.length){
+    ask("Reshuffling replaces the pods saved for " + g.name +
+        ". They are not coming back — is that what you want?",
+        "Reshuffle them", "Keep what I have", makePods);
+    return;
+  }
+  makePods();
+});
+$("podfull").addEventListener("click", function(){
+  S.podFull = !S.podFull;
+  this.setAttribute("aria-pressed", S.podFull ? "true" : "false");
+  savePrefs();
+  renderPods();
+});
+
+$("lookbtn").addEventListener("click", function(){
+  applyTheme(document.documentElement.getAttribute("data-look") === "deep" ? "surface" : "deep");
+  savePrefs();
+});
+$("soundbtn").addEventListener("click", function(){
+  S.sound = !S.sound;
+  syncSoundBtn();
+  if(S.sound) tick();
+  savePrefs();
+});
+$("projbtn").addEventListener("click", function(){
+  setBoard(document.body.getAttribute("data-project") !== "1");
+});
+/* ---- asking ---------------------------------------------------------------
+   Two questions in this app cannot be answered for the Teacher: whether unsaved
+   Entries should be kept, and whether saved Pods should be thrown away. Both use
+   this, and neither uses confirm() — a sandboxed frame may not be allowed to open
+   one, and a modal in front of a class is worse than a question that sits still. */
+/* A label may carry one emphasised head, written "FIN|ished — save them". Only
+   the head is bold, which is what lets the pun land without shouting the whole
+   word — and it is built from nodes rather than from innerHTML, because the
+   question above it interpolates a Group name that a Teacher typed. */
+function setAskLabel(el, label){
+  el.textContent = "";
+  var cut = label.indexOf("|");
+  if(cut < 0){ el.textContent = label; return; }
+  var head = document.createElement("b");
+  head.textContent = label.slice(0, cut);
+  el.appendChild(head);
+  el.appendChild(document.createTextNode(label.slice(cut + 1)));
+}
+
+function ask(text, yesLabel, noLabel, onYes, onNo){
+  $("asktext").textContent = text;
+  setAskLabel($("askyes"), yesLabel);
+  setAskLabel($("askno"), noLabel);
+  $("ask").hidden = false;
+  $("askyes").onclick = function(){ $("ask").hidden = true; if(onYes) onYes(); };
+  $("askno").onclick = function(){ $("ask").hidden = true; if(onNo) onNo(); };
+  $("askyes").focus();
+}
+
+/* ---- collapsing the sidebar -----------------------------------------------
+   Three states, not two: open, collapsed, and collapsed-but-peeking. Peeking is
+   a separate attribute rather than a change of state, so releasing the edge puts
+   it back as it was and a mouse passing through writes no preference. */
+var peekOff = null;
+
+/* Two quick lifts, after the panel has finished moving rather than during — a flash
+   lost under a sliding sidebar is a flash nobody saw. */
+function flashTwice(el){
+  setTimeout(function(){
+    el.classList.remove("flash");
+    void el.offsetWidth;              /* restart it if it is somehow still on */
+    el.classList.add("flash");
+    setTimeout(function(){ el.classList.remove("flash"); }, 700);
+  }, 1000);
+}
+
+function setCollapsed(on){
+  document.body.setAttribute("data-drawer", on ? "collapsed" : "open");
+  document.body.removeAttribute("data-peek");
+  /* Whichever control is now the way back gets the flash. Collapsing points at the
+     nub; expanding points at the collapse button, which has just appeared in a
+     corner of a sidebar the eye was not looking at. */
+  flashTwice(on ? $("expand") : $("collapse"));
+  /* The wheel is sized off the viewport, but the pods and the banner are measured
+     against the stage, which has just changed width. */
+  setTimeout(function(){ renderWheel(); renderPods(); }, 1050);
+}
+
+$("collapse").addEventListener("click", function(){ setCollapsed(true); });
+
+/* Both nubs do the same three things. The stage-bound one starts the peek; the
+   fixed one is what is still under the cursor a moment later. */
+["expand", "expandedge"].forEach(function(id){
+  var n = $(id);
+  n.addEventListener("click", function(){ setCollapsed(false); });
+  n.addEventListener("mouseenter", function(){
+    clearTimeout(peekOff);
+    if(document.body.getAttribute("data-drawer") === "collapsed"){
+      document.body.setAttribute("data-peek", "1");
+    }
+  });
+  n.addEventListener("mouseleave", function(){
+    peekOff = setTimeout(function(){ document.body.removeAttribute("data-peek"); }, 300);
+  });
+});
+document.querySelector(".drawer").addEventListener("mouseenter", function(){
+  clearTimeout(peekOff);
+});
+document.querySelector(".drawer").addEventListener("mouseleave", function(){
+  if(document.body.getAttribute("data-drawer") === "collapsed"){
+    document.body.removeAttribute("data-peek");
+  }
+});
+
+function saveGroup(then){
+  var g = currentGroup();
+  if(!g) return false;
+
+  /* Checked here rather than at the far end of a round trip. A name Sheets will not
+     take is knowable without asking Google, and the refusal puts the cursor in the
+     field, which is the one moment a Teacher is reliably looking at it. */
+  var problem = nameProblemFor(g.name, g);
+  if(problem){
+    nameError = problem;
+    paintName();
+    $("groupname").focus();
+    $("groupname").select();
+    paintSave();
+    return false;
+  }
+  nameError = null;
+  setEntries($("pastebox").value.split("\n"));
+  pushGroup(g, then);
+  paintSave();
+  return true;
+}
+$("usebtn").addEventListener("click", function(){ saveGroup(); });
+$("pastebox").addEventListener("input", paintSave);
+$("groupname").addEventListener("input", function(){
+  /* A server refusal is about a name that is no longer on screen the moment it is
+     edited, so it goes; what replaces it is the live check, if anything is still wrong. */
+  nameError = null;
+  paintName();
+  paintSave();
+});
+
+/* Keys reach this document only while the frame has focus — a click anywhere on
+   the page is enough, and worth knowing before concluding Space is broken. */
+document.addEventListener("keydown", function(ev){
+  var tag = (ev.target.tagName || "").toLowerCase();
+  if(tag === "textarea" || tag === "input" || tag === "select") return;
+  if(ev.code === "Space" || ev.key === " "){
+    if(S.mode !== "single") return;
+    ev.preventDefault();
+    /* At the end of a Round the same key starts the next one. A Teacher's hand is
+       already on it, and the alternative is a key that has quietly stopped working. */
+    if(roundIsDone()){ resetRound(); return; }
+    if($("reveal").hidden){ spin(); } else { closeReveal(); setTimeout(spin, 90); }
+  } else if(ev.key === "Escape"){
+    if(!$("reveal").hidden) closeReveal();
+    else if(S.selected){ S.selected = null; renderPods(); }
+    else if(document.body.getAttribute("data-project") === "1") setBoard(false);
+  } else if(ev.key === "b" || ev.key === "B"){
+    $("projbtn").click();
+  }
+});
+
+window.addEventListener("resize", function(){
+  if(S.mode === "pods") fitPods();
+  if(!$("reveal").hidden && S.current) fitReveal(revealText());
+});
+
+function applyTheme(t){
+  S.theme = t;
+  document.documentElement.setAttribute("data-look", t);
+  $("lookbtn").setAttribute("aria-pressed", t === "deep" ? "true" : "false");
+  $("lookbtn").textContent = t === "deep" ? "Surface theme" : "Deep theme";
+}
+
+/* ---- boot -----------------------------------------------------------------
+   Deep is the default, and the markup already carries data-look="deep" so the
+   board never flashes off-white before this runs. This call only syncs the
+   button to it. */
+loadPrefs();
+document.body.setAttribute("data-drawer", "open");
+applyTheme(S.theme === "surface" ? "surface" : "deep");
+$("who").textContent = BOOT.email || "";
+$("who").title = BOOT.email || "";
+$("podby").value = S.podBy;
+$("podn").value = S.podN;
+$("fullname").checked = S.labelMode === "full";
+$("elimbox").checked = S.elim === "remove";
+$("spinms").value = String(spinStopIndex(S.spinMs));
+$("podfull").setAttribute("aria-pressed", S.podFull ? "true" : "false");
+syncSoundBtn();
+paintElim();
+/* A Teacher with nothing yet starts with something to fill in rather than an
+   empty menu and a question about types. It is deliberately called "New class",
+   which is also the one name it cannot be saved under. */
+if(!GROUPS.length) newGroup("class");
+renderGroupPicker();
+selectGroup(GROUPS.length ? GROUPS[0].id : null);
+paintCalls();
+
+/* A webfont arriving late invalidates every measurement the wheel and the pods
+   just made, so re-render both once it settles — both, not whichever mode
+   happens to be on screen, because the other one keeps its stale sizes until
+   something else disturbs it and then shows a teacher a pod grid of "Jean-Pierre
+   Jaboui…" at a size the fit search had approved. Fonts can also finish loading
+   after this promise resolves once, so `load` gets a second pass. */
+function refit(){
+  fitDrawer();
+  renderWheel();
+  renderPods();
+}
+/* document.fonts.ready resolves when loading is complete *at that moment*, which
+   with display=swap can be before the webfont has been asked for — so it can
+   settle against Segoe UI and never fire again, leaving every canvas measurement
+   in this file sized for the wrong font. That is how the sidebar came to be 20px
+   wider than the longest name in it. fonts.load() asks for the faces and resolves
+   when they are actually there; ready and load stay as belt and braces. */
+if(document.fonts && document.fonts.load){
+  Promise.all([
+    document.fonts.load('500 17px "Barlow Semi Condensed"'),
+    document.fonts.load('600 32px "Barlow Semi Condensed"'),
+    document.fonts.load('400 14px "Barlow"'),
+    document.fonts.load('600 12px "Barlow"')
+  ]).then(refit, function(){});
+}
+if(document.fonts && document.fonts.ready){
+  document.fonts.ready.then(refit);
+}
+window.addEventListener("load", refit);
+
+/* The first fit runs during boot, before the webfont can possibly have arrived,
+   so every canvas measurement in it is against Segoe UI — about 18% wider than
+   Barlow Semi Condensed, which is exactly how the sidebar came to sit 25px wider
+   than the longest name in it. The font promises above are supposed to catch that
+   and do not reliably fire a second time, so measure again once the page has
+   actually painted, and once more after the fonts have had time to land.
+
+   Two extra measurements of a dozen strings is nothing. Depending on precisely
+   when a font promise resolves — which differs between browsers, and between a
+   real browser and a headless one — is not worth the bytes it saves. */
+requestAnimationFrame(fitDrawer);
+setTimeout(refit, 1200);
+})();
+</script>

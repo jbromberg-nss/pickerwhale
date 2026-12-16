@@ -1,0 +1,11 @@
+# Shell scripts must be checked out with LF endings.
+#
+# This is not cosmetic. A CR at the end of a `set -e` line means the shell never
+# arms it, and a CR after a shebang makes the interpreter path wrong — both fail
+# in ways that look like success.
+#
+# This rule once covered a .deb whose dpkg maintainer scripts ran as root mid-install,
+# where a silent no-op left a half-installed package. That package, and the container
+# it installed onto, went with ticket 007; the rule is kept because redeploy.sh and
+# make-fixture.sh are still run from WSL against a Windows checkout.
+*.sh            text eol=lf

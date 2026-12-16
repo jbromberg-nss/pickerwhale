@@ -1,0 +1,524 @@
+<style>
+/* ---------------------------------------------------------------------------
+   PickerWhale — "Epitomizing Ersatz Excellence"
+
+   Ported from server/static/app.html for ticket 005. The visual rules come from
+   the naming ticket and have not changed: puns on nouns and chrome, plain
+   language on anything a teacher taps under time pressure; groups are pods;
+   "Not here today" stays "Not here today".
+
+   Two grounds the teacher picks between: Surface (off-white, red trim — the
+   default) and Deep (dark blue-grey). No OS-theme dependence on purpose — a
+   classroom board's theme is whatever the machine was left on, and a projected
+   instrument must not change character because of it. Every colour is painted
+   from a token.
+--------------------------------------------------------------------------- */
+:root{
+  --ground:#F8F6F3;
+  --raised:#FFFFFF;
+  --raised-2:#F0ECE8;
+  --line:#DCD4CE;
+  --ink:#1F1B1A;
+  --ink-dim:#6B625E;
+  --accent:#C0342C;
+  --accent-ink:#FFFFFF;
+  --warn:#A32820;
+  --pod-font:32px;
+  --pointer:#1F1B1A;
+  /* The banner ground: opaque enough to read a name over a wedge, sheer enough
+     that the wheel is plainly still there behind it. */
+  --scrim:rgba(248,246,243,.90);
+}
+:root[data-look="deep"]{
+  --ground:#161C24;
+  --raised:#1E2630;
+  --raised-2:#28323E;
+  --line:#3A4654;
+  --ink:#E8EDF2;
+  --ink-dim:#94A2B2;
+  --accent:#E5564B;
+  --accent-ink:#161C24;
+  --warn:#F07068;
+  --pointer:#E8EDF2;
+  --scrim:rgba(20,26,34,.88);
+}
+
+*{box-sizing:border-box;}
+html,body{height:100%;}
+body{
+  margin:0;background:var(--ground);color:var(--ink);
+  font-family:"Barlow","Segoe UI",system-ui,sans-serif;font-size:16px;
+  overflow:hidden;-webkit-font-smoothing:antialiased;
+  /* A smartboard is a touch device. Nothing here binds Touch Events — every
+     interaction is a click — and this kills the 300ms double-tap delay without
+     changing a single handler. */
+  touch-action:manipulation;
+}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;touch-action:manipulation;}
+button:focus-visible,select:focus-visible,textarea:focus-visible,input:focus-visible{
+  outline:3px solid var(--accent);outline-offset:2px;
+}
+
+/* ---- shell ---------------------------------------------------------------- */
+.app{display:grid;grid-template-rows:auto 1fr;height:100%;}
+/* The drawer is sized to its own content by fitDrawer(), capped at the 330px it
+   used to be fixed at. A class of short names should not reserve a column wide
+   enough for a long one. */
+.body{position:relative;display:grid;grid-template-columns:var(--drawer,330px) 1fr;
+  min-height:0;transition:grid-template-columns 1s ease;}
+/* Collapsed, the column goes to nothing and the stage takes the room. Peeking
+   borrows the same width without changing the state, so letting go of the edge
+   puts it back exactly as it was. */
+body[data-drawer="collapsed"] .body{grid-template-columns:0 1fr;}
+body[data-drawer="collapsed"][data-peek="1"] .body{grid-template-columns:var(--drawer,330px) 1fr;}
+body[data-project="1"] .rail,
+body[data-project="1"] .drawer{display:none;}
+body[data-project="1"] .body{grid-template-columns:1fr;}
+
+/* ---- top rail ------------------------------------------------------------- */
+.rail{
+  display:flex;align-items:center;gap:14px;padding:9px 14px;
+  background:var(--raised);border-bottom:1px solid var(--line);
+  overflow:hidden;
+}
+.brand{display:flex;flex-direction:column;gap:1px;white-space:nowrap;flex:none;}
+.brand .wordmark{
+  font-family:"Anton","Barlow Semi Condensed","Segoe UI",sans-serif;font-size:21px;
+  letter-spacing:.02em;display:flex;align-items:center;gap:8px;line-height:1;
+}
+/* The wordmark's whale is the same artwork as the needle, turned a quarter turn
+   so it swims right instead of diving. The box is sized for the turned whale and
+   the whale itself is sized for the box it is turned OUT of, because a transform
+   moves paint and not layout — get that backwards and the rail reserves a tall
+   narrow slot and the whale hangs out of it. */
+.brand .wordmark .whalemark{position:relative;width:30px;height:20px;flex:none;}
+.brand .wordmark .whalemark .whale{position:absolute;left:50%;top:50%;
+  width:20px;height:30px;transform:translate(-50%,-50%) rotate(-90deg);}
+.brand .slogan{
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:11px;font-weight:500;
+  letter-spacing:.03em;color:var(--ink-dim);font-style:italic;
+}
+.rail-sep{width:1px;height:28px;background:var(--line);flex:none;}
+.rail-spacer{flex:1;min-width:8px;}
+.field{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-dim);white-space:nowrap;}
+.field label{text-transform:uppercase;letter-spacing:.08em;font-weight:600;font-size:10.5px;}
+select,input[type=number],input[type=text]{
+  font-family:"Barlow","Segoe UI",sans-serif;font-size:14px;
+  background:var(--raised-2);color:var(--ink);
+  border:1px solid var(--line);border-radius:5px;padding:5px 8px;
+}
+input[type=number]{width:64px;font-variant-numeric:tabular-nums;}
+.seg{display:flex;border:1px solid var(--line);border-radius:5px;overflow:hidden;flex:none;}
+.seg button{padding:5px 10px;font-size:13px;font-weight:600;color:var(--ink-dim);background:var(--raised-2);white-space:nowrap;}
+.seg button+button{border-left:1px solid var(--line);}
+.seg button[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink);}
+.seg.big button{padding:7px 16px;font-size:14px;}
+.tbtn{
+  padding:6px 11px;border:1px solid var(--line);border-radius:5px;
+  background:var(--raised-2);font-size:13px;font-weight:600;white-space:nowrap;flex:none;
+}
+.tbtn[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);}
+.tbtn.icon{padding:5px 9px;display:inline-flex;align-items:center;}
+.tbtn.icon svg{width:19px;height:19px;display:block;}
+#soundbtn .waves{display:none;}
+#soundbtn[aria-pressed="true"] .waves{display:block;}
+#soundbtn[aria-pressed="true"] .mute{display:none;}
+.whobox{display:flex;flex-direction:column;align-items:flex-end;gap:1px;flex:none;min-width:0;}
+.who{font-size:11.5px;color:var(--ink-dim);white-space:nowrap;
+  max-width:24ch;overflow:hidden;text-overflow:ellipsis;}
+.bug{font-size:10.5px;color:var(--ink-dim);text-decoration:none;white-space:nowrap;
+  border-bottom:1px dotted var(--line);}
+.bug:hover{color:var(--accent);border-bottom-color:var(--accent);}
+
+/* ---- drawer --------------------------------------------------------------- */
+.drawer{
+  background:var(--raised);border-right:1px solid var(--line);
+  display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden;
+}
+.drawer h3{
+  margin:0;padding:12px 15px 7px;
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:12px;font-weight:700;
+  letter-spacing:.11em;text-transform:uppercase;color:var(--ink-dim);
+  display:flex;align-items:baseline;gap:8px;
+}
+.count{color:var(--accent);font-variant-numeric:tabular-nums;}
+.railbtn{margin-left:auto;padding:0 2px;line-height:1;font-size:14px;
+  color:var(--ink-dim);letter-spacing:-.08em;display:inline-flex;align-items:center;gap:3px;}
+.railbtn span{font-size:9.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;}
+.railbtn:hover{color:var(--accent);}
+
+/* A tall thin strip, so brushing the edge and pressing the button are the same
+   gesture. Hidden while the sidebar is open — there is nothing to go back to. */
+.nub{position:absolute;left:0;top:50%;transform:translateY(-50%);z-index:20;
+  width:18px;height:130px;border-radius:0 6px 6px 0;
+  background:var(--raised-2);border:1px solid var(--line);border-left:none;
+  color:var(--ink-dim);font-size:13px;line-height:1;letter-spacing:-.08em;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;}
+/* The word runs up the strip, because the strip is tall and thin and the word
+   would not otherwise fit anywhere a thumb is already heading. */
+.nub span{writing-mode:vertical-rl;transform:rotate(180deg);
+  font-size:9.5px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;}
+.nub:hover{color:var(--accent);border-color:var(--accent);}
+body:not([data-drawer="collapsed"]) .nub{display:none;}
+/* Positioned against .body rather than the stage, so it stays at the left edge while
+   the stage slides away — and against .body rather than the viewport, so it sits at
+   the same height as the nub it is standing in for. Above the drawer that is sliding
+   out underneath it. It exists only during a peek: the rest of the time the
+   stage-bound nub is already at the edge and a second one would just be a second one. */
+.nub.edge{display:none;z-index:40;}
+body[data-drawer="collapsed"][data-peek="1"] .nub.edge{display:flex;}
+/* Two quick lifts once the sidebar has finished leaving, so the way back is
+   noticed rather than hunted for. */
+@keyframes nubflash{50%{filter:brightness(2);}}
+.nub.flash,
+.railbtn.flash{animation:nubflash .26s ease-in-out 2;}
+.list{flex:1;overflow-y:auto;padding:0 7px 8px;min-height:0;}
+.row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:17px;font-weight:500;}
+.row:hover{background:var(--raised-2);}
+/* The name takes only the width it needs, so the tick that follows it sits
+   against the name rather than being shoved to the far side of the row by a
+   name box stretched to fill. The button is what holds the right edge. */
+.row .name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.row[data-absent="1"] .name{text-decoration:line-through;color:var(--ink-dim);}
+.row[data-picked="1"] .name{color:var(--ink-dim);}
+.tally{margin-left:-3px;font-size:11px;font-weight:700;color:var(--accent-ink);background:var(--accent);
+  border-radius:10px;padding:1px 7px;font-family:"Barlow","Segoe UI",sans-serif;}
+.rowbtn{font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--ink-dim);border:1px solid var(--line);border-radius:4px;padding:2px 6px;
+  font-family:"Barlow","Segoe UI",sans-serif;flex:none;margin-left:auto;}
+.rowbtn:hover{color:var(--warn);border-color:var(--warn);}
+/* A custom group has no people in it, so it has nobody to mark absent and no
+   surname to shorten. The controls are absent rather than disabled: a greyed-out
+   button still asks to be read. */
+body[data-kind="custom"] .rowbtn{display:none;}
+body[data-kind="custom"] #podfull{display:none;}
+/* Nor is there anyone to be away: an Absence is a fact about a person, and the
+   result screen for a list of topics should not offer to record one. */
+body[data-kind="custom"] #absentbtn{display:none;}
+.paste{padding:10px 15px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px;flex:none;}
+textarea{width:100%;height:80px;resize:vertical;
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:15px;
+  background:var(--raised-2);color:var(--ink);border:1px solid var(--line);
+  border-radius:5px;padding:8px;}
+/* Quiet until there is something to save, and then it is the only coloured thing
+   in the drawer. A button that is always bright says nothing about whether it
+   needs pressing. */
+.pbtn{padding:8px;border-radius:5px;background:var(--raised-2);color:var(--ink-dim);
+  border:1px solid var(--line);
+  font-weight:700;font-size:13.5px;letter-spacing:.04em;text-transform:uppercase;}
+.pbtn[data-dirty="1"]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);}
+.pbtn:hover{border-color:var(--accent);}
+.dupwarn{margin:0 15px 10px;padding:8px 10px;border-radius:5px;
+  border:1px solid var(--warn);color:var(--warn);font-size:12.5px;line-height:1.4;}
+.dupwarn[hidden]{display:none;}
+/* Stacked rather than side by side. Two columns needed about 390px to show both
+   dropdowns whole, which is wider than the drawer is allowed to get — so they
+   would have been permanently clipped in service of saving one row of height. */
+.setblock{display:grid;grid-template-columns:1fr;
+  border-top:1px solid var(--line);flex:none;}
+.setrow{display:flex;flex-direction:column;gap:5px;padding:9px 15px;min-width:0;}
+.setrow label{font-size:10.5px;font-weight:600;letter-spacing:.08em;
+  text-transform:uppercase;color:var(--ink-dim);}
+.setrow select{width:100%;}
+
+/* A whole row is the hit target, not the 13px box — this is a smartboard, and the
+   thing pressing it is a finger. */
+.checkrow{display:flex;align-items:center;gap:9px;padding:2px 0 9px;cursor:pointer;
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;
+  font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--ink-dim);}
+.checkrow:hover{color:var(--ink);}
+.checkrow input{width:16px;height:16px;margin:0;accent-color:var(--accent);flex:none;}
+body[data-kind="custom"] .checkrow{display:none;}
+
+/* The three stops are the labels; the track is just the thing you drag between
+   them. No numeric readout, because the stop you are on is already written under it. */
+.setrow.slider input[type=range]{width:100%;margin:2px 0 0;accent-color:var(--accent);}
+.setrow.slider .ticks{display:flex;justify-content:space-between;margin-top:1px;
+  font-size:10.5px;font-weight:600;letter-spacing:.06em;color:var(--ink-dim);}
+/* ---- sessions ------------------------------------------------------------- */
+.sessions{padding:2px 15px 10px;border-top:1px solid var(--line);margin-top:6px;}
+.sessions h4{margin:10px 0 7px;font-size:12px;font-weight:700;letter-spacing:.1em;
+  text-transform:uppercase;color:var(--ink-dim);}
+.slist{display:flex;flex-direction:column;gap:3px;margin-bottom:8px;}
+.slist:empty{display:none;}
+/* The name is the button. A Session is loaded far more often than it is deleted, so
+   the common act gets the whole row and the rare one gets a small mark beside it. */
+.sitem{display:flex;align-items:center;gap:6px;}
+.sitem .go{flex:1;min-width:0;text-align:left;padding:5px 8px;border-radius:5px;
+  background:var(--raised-2);color:var(--ink);
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:14px;font-weight:600;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.sitem .go:hover{background:var(--accent);color:var(--accent-ink);}
+.sitem .go small{font-weight:500;opacity:.62;}
+.sitem .kill{flex:none;width:22px;padding:4px 0;border-radius:5px;
+  color:var(--ink-dim);font-size:15px;line-height:1;}
+.sitem .kill:hover{color:var(--accent);}
+.srow{display:flex;gap:6px;}
+.srow input{flex:1;min-width:0;font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;
+  font-size:14px;font-weight:600;}
+.sbtn{flex:none;padding:6px 11px;border-radius:5px;background:var(--raised-2);
+  color:var(--ink-dim);border:1px solid var(--line);
+  font-weight:700;font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;}
+.sbtn:hover{border-color:var(--accent);color:var(--ink);}
+
+.hintline{padding:4px 15px 12px;font-size:12px;color:var(--ink-dim);line-height:1.45;}
+/* A failed save. Persistent and quiet by design (ticket 006): the marker stays until
+   the write works, because the thing a Teacher must not do is close the page believing
+   the list is safe. Not a modal — a modal in front of twenty-five children is worse
+   than a sentence that waits, and this one can be tapped to try again. */
+.hintline[data-bad="1"]{color:var(--accent);font-weight:600;cursor:pointer;}
+.paste input[type=text]{width:100%;font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;
+  font-size:16px;font-weight:600;}
+/* Sits directly under the field it is about. Small, because it is a correction and
+   not an alarm — the Teacher is already looking here. */
+.nameerr{margin-top:5px;font-size:11.5px;line-height:1.4;color:var(--accent);font-weight:600;}
+.nameerr[hidden]{display:none;}
+/* Quiet until you mean it. Red is the only signal it gets — no fill, no border
+   weight — because it sits under everything else a teacher touches all lesson. */
+.delgroup{margin:0 15px 12px;padding:6px 8px;border-radius:5px;flex:none;
+  font-family:"Barlow","Segoe UI",sans-serif;font-size:11.5px;font-weight:600;
+  letter-spacing:.04em;color:var(--warn);opacity:.62;border:1px solid transparent;}
+.delgroup:hover{opacity:1;border-color:var(--warn);}
+.delgroup[data-arm="1"]{opacity:1;border-color:var(--warn);background:var(--warn);color:#FFF;}
+.delgroup[hidden]{display:none;}
+/* Appears only when a Round is under way. Quiet, because clearing the Round is
+   not what a teacher is usually reaching for. */
+.resetpicked{margin:0 15px 9px;padding:7px 10px;border:1px solid var(--line);
+  border-radius:5px;background:var(--raised-2);flex:none;
+  font-family:"Barlow","Segoe UI",sans-serif;font-size:12px;font-weight:600;
+  letter-spacing:.04em;color:var(--ink-dim);}
+.resetpicked:hover{color:var(--ink);border-color:var(--accent);}
+.resetpicked[hidden]{display:none;}
+.empty{padding:14px 15px;color:var(--ink-dim);font-size:13px;line-height:1.5;}
+
+/* ---- stage ---------------------------------------------------------------- */
+.stage{position:relative;display:flex;flex-direction:column;min-height:0;min-width:0;padding:8px;}
+/* The only chrome board mode keeps, and it is a hint rather than a control:
+   pointer-events are off so a finger aiming at the wheel can never land on it,
+   and it is dim and small because it is for the one moment somebody needs it and
+   invisible the rest of the lesson. */
+.boardhint{display:none;}
+body[data-project="1"] .boardhint{
+  display:block;position:absolute;top:6px;left:50%;transform:translateX(-50%);
+  z-index:5;pointer-events:none;white-space:nowrap;
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:12px;
+  font-weight:700;letter-spacing:.14em;text-transform:uppercase;
+  color:var(--ink-dim);opacity:.62;}
+.stage-inner{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:8px;min-height:0;min-width:0;}
+body[data-mode="single"] .stage-pods{display:none;}
+body[data-mode="pods"] .stage-wheel{display:none;}
+/* The whale hangs above the wheel box, and in board mode the wheel column
+   filled the stage exactly — so the flukes ran off the top of the screen with
+   nowhere to go. The wheel size is a variable now, and the column reserves the
+   overhang as padding, which costs the wheel some diameter. Cheap: the wheel is
+   theatre, and the full-screen result is the thing that has to be big. */
+.stage-wheel{display:flex;flex-direction:column;align-items:center;gap:8px;min-height:0;
+  --wheel:min(62vh,56vw);padding-top:calc(var(--wheel) * .15);}
+body[data-project="1"] .stage-wheel{--wheel:min(70vh,64vw);}
+
+.wheelwrap{position:relative;width:var(--wheel);aspect-ratio:1;min-width:220px;}
+
+/* ---- the end of a Round ----------------------------------------------------
+   The wheel does not vanish, it recedes — a Teacher and twenty-five children have
+   been watching it for ten minutes and having it disappear would read as a fault.
+   Slow enough to be narrated over, which is the point of the whole panel. */
+.wheelwrap svg.wheel,
+.pointer{transition:opacity .7s ease;}
+body[data-round="done"] svg.wheel,
+body[data-round="done"] .pointer{opacity:.08;pointer-events:none;}
+
+.roundend{position:absolute;inset:0;z-index:15;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;
+  text-align:center;padding:0 8%;
+  opacity:0;transition:opacity .7s ease .25s;}
+.roundend[hidden]{display:none;}
+body[data-round="done"] .roundend{opacity:1;}
+.roundend-word{margin:0;font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;
+  font-size:clamp(20px,4.2vh,44px);font-weight:600;line-height:1.2;color:var(--ink);}
+
+/* There is nothing to spin, so the control that spins is not offered. */
+body[data-round="done"] #spinbtn{display:none;}
+.wheelwrap svg.wheel{width:100%;height:100%;display:block;}
+#rotor{transform-origin:500px 500px;}
+/* Two-tone, like a gauge needle: a solid silhouette with a ground-coloured halo,
+   so it stays readable over every wedge instead of dissolving into the light
+   ones. The snout lands exactly where the old triangle's tip did — 30px below
+   the top of the wheel box, just inside the bezel — because that geometry was
+   the part that worked; only the shape changed. transform-origin sits up in the
+   flukes so the spin's flap hinges from the tail. */
+/* Sized in percentages of the wheel box, which is square, so the whale grows
+   with the wheel instead of shrinking into a speck on a 75" panel. The snout
+   lands at 5.5% — just inside the bezel at 3% — whatever the board's size, and
+   the 14.2% above the box is what .stage-wheel's padding reserves. */
+.pointer{position:absolute;top:-14.1%;left:50%;transform:translateX(-50%);
+  width:13%;height:19.6%;transform-origin:50% 7%;
+  filter:drop-shadow(1.5px 0 0 var(--ground)) drop-shadow(-1.5px 0 0 var(--ground))
+         drop-shadow(0 1.5px 0 var(--ground)) drop-shadow(0 -1.5px 0 var(--ground));}
+/* The whale is the admin's artwork, inlined by Whale.html — it carries its own colours
+   rather than being painted from --pointer, so the theme does not own it. Its own
+   cyan outline does most of the separating; the ground-coloured halo above stays
+   as the backstop on the teal and blue wedges, which are the closest in hue to it
+   and the two it most needs to be legible against. */
+.pointer .whale{width:100%;height:100%;display:block;}
+.brand .wordmark .whalemark .whale{display:block;}
+/* Light wedges (yellow especially) dissolve into an off-white ground without a
+   rim. Reads as an instrument bezel, exists because of a real defect. */
+.bezel{fill:none;stroke:var(--line);stroke-width:6;}
+/* The pegs the whale rides. A flat mid-grey rather than a ringed disc: they are
+   hardware, not information, and the ringed version competed with the labels for
+   attention. Mid-grey also means one value works on every wedge and in either
+   theme, with no token to keep in step. */
+.peg{fill:#8E8E8E;fill-opacity:.6;}
+.hub{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+  width:14%;aspect-ratio:1;border-radius:50%;background:var(--ground);
+  border:3px solid var(--line);display:grid;place-items:center;
+  font-family:"Anton","Barlow Semi Condensed",sans-serif;font-size:clamp(10px,1.5vw,20px);
+  color:var(--ink-dim);letter-spacing:.04em;}
+.spin{padding:13px 50px;border-radius:8px;background:var(--accent);color:var(--accent-ink);
+  font-family:"Anton","Barlow Semi Condensed",sans-serif;font-size:clamp(19px,3.2vh,36px);
+  letter-spacing:.08em;text-transform:uppercase;box-shadow:0 4px 0 rgba(0,0,0,.28);}
+.spin:active{transform:translateY(3px);box-shadow:0 1px 0 rgba(0,0,0,.28);}
+.spin[disabled]{opacity:.4;cursor:default;box-shadow:none;}
+.hint{font-size:12px;color:var(--ink-dim);letter-spacing:.02em;text-align:center;}
+
+/* ---- pods ----------------------------------------------------------------- */
+.stage-pods{display:flex;flex-direction:column;gap:11px;width:100%;height:100%;min-height:0;}
+.podbar{display:flex;align-items:center;gap:11px;flex-wrap:wrap;flex:none;}
+.podbar .go{padding:9px 22px;border-radius:7px;background:var(--accent);
+  color:var(--accent-ink);font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;
+  font-size:16px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;}
+.podnote{font-size:12.5px;color:var(--ink-dim);flex:1;min-width:140px;}
+/* Soft yellow in both grounds: a wash of the same hue rather than two colours to
+   keep in step, so it reads as a note and never as a warning. */
+.savednote{flex:none;padding:6px 11px;border-radius:5px;
+  background:rgba(226,184,56,.16);border:1px solid rgba(226,184,56,.42);
+  color:var(--ink);font-size:12.5px;letter-spacing:.01em;}
+.savednote[hidden]{display:none;}
+
+.ask{position:absolute;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;
+  background:var(--scrim);}
+.ask[hidden]{display:none;}
+.ask-card{max-width:36rem;padding:22px 26px;border-radius:10px;
+  background:var(--raised);border:1px solid var(--line);border-top:4px solid var(--accent);
+  box-shadow:0 12px 40px rgba(0,0,0,.28);text-align:center;}
+.ask-text{margin:0 0 16px;font-size:clamp(14px,2vh,20px);line-height:1.5;color:var(--ink);}
+.ask-acts{display:flex;gap:11px;justify-content:center;flex-wrap:wrap;}
+/* Not uppercased, unlike the buttons this shares a class with: "FINished" only
+   reads as a joke in mixed case, and uppercasing it produced FINISHED. */
+.ask .ract{text-transform:none;letter-spacing:.01em;font-weight:500;}
+.ask .ract b{font-weight:800;}
+.podgrid{flex:1;min-height:0;display:grid;gap:10px;
+  grid-template-columns:repeat(auto-fit,minmax(200px,1fr));align-content:start;overflow:hidden;}
+.pod{border:2px solid var(--line);border-radius:9px;padding:8px 10px;
+  display:flex;flex-direction:column;gap:2px;min-width:0;background:var(--raised);}
+.pod.target{border-color:var(--accent);cursor:copy;}
+.pod h4{margin:0 0 3px;font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;
+  font-size:calc(var(--pod-font) * .62);font-weight:700;letter-spacing:.06em;
+  text-transform:uppercase;color:var(--accent);line-height:1.1;}
+/* The size of the pod, dimmed so it never reads as part of the pod's name. */
+.pod h4 .podcount{color:var(--ink-dim);font-weight:600;letter-spacing:.02em;}
+.pod ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:1px;}
+/* One Entry, one line. The self-hosted prototype wrapped instead, on the
+   argument that a two-line "Jean-Pierre Beltoise" at 40px beats one clipped line
+   at 15px — but that was before Entries were abbreviated by default, and
+   "Jean-Pierre B." does not need the second line. A wrapped pod also costs the
+   whole grid height, so every other name shrinks to pay for the longest one.
+   Ellipsis is the floor, not the plan: the fit search below only settles there
+   if nothing else works. */
+.pod li{font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:var(--pod-font);
+  font-weight:600;line-height:1.12;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;
+  border-radius:4px;padding:0 3px;cursor:pointer;}
+.pod li[data-sel="1"]{background:var(--accent);color:var(--accent-ink);}
+.podempty{grid-column:1/-1;align-self:center;justify-self:center;text-align:center;
+  color:var(--ink-dim);font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:30px;}
+
+/* ---- reveal --------------------------------------------------------------- */
+/* A banner across the wheel rather than a curtain over it. The layer is
+   transparent to the pointer so the Spin button underneath stays live and a click
+   anywhere off the banner falls through to the document handler that closes it;
+   only the band itself takes clicks. */
+.reveal{position:absolute;inset:0;z-index:40;display:flex;align-items:center;
+  justify-content:center;pointer-events:none;}
+.reveal[hidden]{display:none;}
+.reveal-band{pointer-events:auto;width:100%;
+  background:var(--scrim);
+  -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);
+  border-top:3px solid var(--accent);border-bottom:3px solid var(--accent);
+  display:flex;flex-direction:column;align-items:center;gap:.35vh;
+  padding:1.1vh 2vw;}
+.reveal-eyebrow{font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;
+  font-size:clamp(13px,2.1vh,26px);font-weight:600;letter-spacing:.32em;
+  text-transform:uppercase;color:var(--accent);}
+.reveal-name{font-family:"Anton","Barlow Semi Condensed",sans-serif;line-height:.98;
+  text-align:center;text-wrap:balance;max-width:100%;word-break:break-word;}
+.ract{padding:10px 22px;border-radius:8px;border:2px solid var(--line);
+  font-family:"Barlow Semi Condensed","Segoe UI",sans-serif;font-size:clamp(15px,2.2vh,26px);
+  font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink);}
+.ract:hover{border-color:var(--accent);}
+.ract.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);}
+/* The quiet row under the buttons: marking an Absence, and switching whether a
+   pick comes off the wheel. Both belong here rather than competing as buttons —
+   one is rare, the other is a standing preference a teacher changes once and
+   then forgets. Still real touch targets; quiet is not the same as small. */
+.rtextrow{display:flex;flex-wrap:wrap;gap:4px 18px;justify-content:center;align-items:baseline;}
+.rtext{margin-top:.2vh;padding:5px 12px;
+  font-family:"Barlow","Segoe UI",sans-serif;
+  font-size:clamp(10px,1.25vh,15px);font-weight:500;letter-spacing:.05em;
+  color:var(--ink-dim);opacity:.6;border-bottom:1px solid transparent;}
+.rtext:hover{opacity:1;color:var(--warn);border-bottom-color:var(--warn);}
+.reveal-foot{display:flex;flex-direction:column;align-items:center;gap:.3vh;margin-top:.3vh;}
+.reveal-meta{font-size:clamp(11px,1.5vh,17px);color:var(--ink-dim);letter-spacing:.04em;}
+/* A label that holds still with a switch beside it, rather than a button whose
+   text rewrites itself or one you have to press to find out what it was. Two
+   sizes: on the banner it matches the keyboard hints, in the pod bar it matches
+   the controls around it. */
+.revtoggle,.swtoggle{display:inline-flex;align-items:center;gap:.8em;padding:6px 8px;
+  font-family:"Barlow","Segoe UI",sans-serif;color:var(--ink-dim);letter-spacing:.04em;}
+.revtoggle{font-size:clamp(11px,1.5vh,17px);}
+.swtoggle{font-size:13px;font-weight:600;letter-spacing:.02em;white-space:nowrap;flex:none;}
+.revtoggle:hover,.swtoggle:hover{color:var(--ink);}
+.sw{width:2.5em;height:1.3em;border-radius:1em;flex:none;position:relative;
+  background:var(--raised-2);border:1.5px solid var(--line);}
+.sw::after{content:"";position:absolute;top:50%;left:.15em;
+  transform:translateY(-50%);width:.88em;height:.88em;border-radius:50%;
+  background:var(--ink-dim);}
+[aria-pressed="true"] > .sw{background:var(--accent);border-color:var(--accent);}
+[aria-pressed="true"] > .sw::after{left:calc(100% - 1.03em);background:var(--accent-ink);}
+
+/* ---- refusal card ---------------------------------------------------------
+   The gate's other branch. A student who opens the URL sees this, and it must
+   not look like a broken app. */
+.refuse{display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;}
+.card{width:100%;max-width:44rem;background:var(--raised);
+  border:1px solid var(--line);border-top:6px solid var(--accent);border-radius:10px;
+  padding:clamp(24px,5vw,56px);
+  box-shadow:0 1px 2px rgba(0,0,0,.04),0 12px 32px rgba(0,0,0,.06);}
+/* The card carries the wordmark and nothing else above the message. The space the
+   tagline used to occupy stays, because the gap is what makes the wordmark read as a
+   mark rather than as the first line of the sentence below it. */
+.card h1{margin:0 0 2rem;font-family:"Anton","Barlow Semi Condensed",sans-serif;font-weight:400;
+  font-size:clamp(2.5rem,7vw,4.5rem);line-height:1.05;letter-spacing:-.02em;}
+.card .no{margin:0 0 .75rem;font-size:clamp(1.1rem,2.4vw,1.6rem);
+  color:var(--accent);font-weight:600;}
+.card .note{margin:0;color:var(--ink-dim);font-size:clamp(.95rem,1.8vw,1.15rem);}
+/* Only the pending card has an action. It is the one visitor who gets in by waiting. */
+.card .ract{margin-top:1.7rem;}
+
+@media (prefers-reduced-motion:reduce){
+  .spin:active{transform:none;}
+  .body{transition:none;}
+  .nub.flash,
+  .railbtn.flash{animation:none;}
+  .wheelwrap svg.wheel,
+  .pointer,
+  .roundend{transition:none;}
+}
+@media (max-width:900px){
+  .body{grid-template-columns:1fr;}
+  .drawer{display:none;}
+}
+</style>

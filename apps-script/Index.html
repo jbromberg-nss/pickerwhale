@@ -1,0 +1,332 @@
+<!--
+  PickerWhale — the page.
+
+  Two branches, decided server-side: the app for a Teacher whose spreadsheet opened,
+  and one card for everybody else. The card is not a fallback — under a DOMAIN
+  deployment a student can reach this URL, and this is what they get.
+
+  Amended by ticket 016. The card now carries three meanings, and the difference
+  between them is the whole of its copy: REFUSED (not staff), PENDING (staff, being
+  provisioned, come back in five minutes) and ERROR (something is wrong and the app
+  has stopped rather than guess). They share one layout because a Teacher only ever
+  sees one of them, and what separates them is what it says, not how it looks.
+
+  The viewport meta tag is deliberately NOT here: HTML Service silently discards a
+  <meta viewport> written into the file. It is set server-side with
+  .addMetaTag('viewport', ...) in Code.js.
+
+  BOOT carries the Teacher's Classes, inlined at load. That is the load contract the
+  whole substrate choice rests on, and ticket 005 exists to prove it: after this page
+  is served, nothing on it talks to the server again.
+-->
+<!DOCTYPE html>
+<!-- Deep is the default ground, set here rather than by script so the board never
+     flashes off-white before the JS runs. The theme button still flips it. -->
+<html lang="en" data-look="deep">
+  <head>
+    <base target="_top">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <!-- A THIRD host, beyond the two ticket 010 cleared. display=swap means a
+         blocked or slow fonts.googleapis.com costs the wordmark, not the app;
+         every family below falls back to Segoe UI, and the wheel re-measures
+         itself once document.fonts settles either way. -->
+    <link rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Anton&family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@500;600;700&display=swap">
+    <?!= include_('Whale'); ?>
+    <?!= include_('Styles'); ?>
+  </head>
+
+  <? if (state !== 'app') { ?>
+  <body>
+    <div class="refuse" data-state="<?= state ?>">
+      <main class="card">
+        <h1>PickerWhale</h1>
+        <p class="no"><?= headline ?></p>
+        <p class="note"><?= reason ?></p>
+        <? if (state === 'pending') { ?>
+        <!-- The one card with something to do on it. A Teacher who is being set up
+             is the only visitor here who gets in by waiting, so they get the button
+             that does the waiting for them. -->
+        <button class="ract primary" onclick="location.reload()">Check again</button>
+        <? } ?>
+      </main>
+    </div>
+  </body>
+  <? } else { ?>
+  <body data-project="0" data-mode="single">
+  <script>var BOOT = <?!= boot ?>;</script>
+
+  <div class="app">
+
+    <div class="rail">
+      <div class="brand">
+        <span class="wordmark">
+          <span class="whalemark" aria-hidden="true"><i class="whale"></i></span>
+          PickerWhale
+        </span>
+        <span class="slogan"><?= slogan ?></span>
+      </div>
+      <div class="rail-sep"></div>
+      <div class="seg big" id="modeseg">
+        <button data-mode="single" aria-pressed="true">Pick one</button>
+        <button data-mode="pods" aria-pressed="false">Make pods</button>
+      </div>
+      <div class="rail-sep"></div>
+      <div class="field" id="groupfield">
+        <label for="groupsel">Group</label>
+        <select id="groupsel"></select>
+      </div>
+      <div class="rail-spacer"></div>
+      <span class="whobox">
+        <span class="who" id="who" title=""></span>
+        <a class="bug" href="mailto:admin@example.org?subject=PickerWhale">Report bugs</a>
+      </span>
+      <button class="tbtn" id="lookbtn" aria-pressed="false">Deep theme</button>
+      <!-- Sound on is the default, and the markup carries it for the same reason
+           data-look="deep" does: syncSoundBtn() runs after boot, and a button that
+           starts muted would show the crossed-out icon for a beat first. -->
+      <button class="tbtn icon" id="soundbtn" aria-pressed="true" aria-label="Sound on" title="Sound on">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 9.5h3.2L11 6v12L7.2 14.5H4z" fill="currentColor"/>
+          <g class="waves" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <path d="M14.4 9.6a3.6 3.6 0 0 1 0 4.8"/>
+            <path d="M17.1 7.2a7.2 7.2 0 0 1 0 9.6"/>
+          </g>
+          <g class="mute" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <path d="M14.6 9.8l4.8 4.4M19.4 9.8l-4.8 4.4"/>
+          </g>
+        </svg>
+      </button>
+      <button class="tbtn" id="projbtn" aria-pressed="false">Board mode</button>
+    </div>
+
+    <div class="body">
+      <!-- The same button, pinned to the left edge, and only there while the sidebar
+           is peeking. The nub inside the stage rides the stage: the moment a hover
+           starts the preview it slides 330px right, out from under the cursor that
+           summoned it. This one sits outside the columns so it cannot move — and it
+           hangs off .body rather than the viewport so the two share a latitude,
+           which they did not when this one was fixed and centred on the screen. -->
+      <button class="nub edge" id="expandedge" aria-label="Expand the sidebar"><span>expand</span>&raquo;</button>
+
+      <!--
+        One column, no tabs. Everything about the Class a teacher touches is in
+        view at once: who is in the Class, how the wheel labels them, how long a
+        spin takes, and the box they type into. "After a pick" is not here — it
+        moved to the result screen, which is where a teacher is standing when the
+        question actually comes up.
+      -->
+      <aside class="drawer">
+        <h3><span id="headword">In this class</span> <span class="count" id="livecount">0</span>
+          <button class="railbtn" id="collapse" aria-label="Collapse the sidebar">&laquo;<span>collapse</span></button>
+        </h3>
+        <div class="dupwarn" id="dupwarn" hidden></div>
+        <div class="list" id="list"></div>
+
+        <!-- Only while there is something to reset: a Round that has not started
+             has no state to clear, and a button that is always there is a button
+             nobody reads. Ends the Round, in the glossary's terms. -->
+        <button class="resetpicked" id="resetpicked" hidden>Reset previously picked</button>
+
+        <div class="setblock">
+          <!-- Two settings, two shapes, chosen to match the question each asks.
+               Whether to spell a name out is yes or no, so it is a checkbox; how
+               long a spin lasts is a position on a scale, so it is a slider with
+               its three stops labelled. Neither needs opening to be read. -->
+          <!-- The same rule as the one on the result screen, deliberately in both
+               places. The result screen is where the question comes up mid-lesson
+               ("does Niki go back in?"); this is where a Teacher setting a Class up
+               in September expects to find it. One state, two ways in. -->
+          <label class="checkrow" id="elimrow">
+            <input type="checkbox" id="elimbox">
+            <span id="elimlabel">Remove names once picked</span>
+          </label>
+          <label class="checkrow" id="fullnamerow">
+            <input type="checkbox" id="fullname">
+            <span>Display full name</span>
+          </label>
+          <div class="setrow slider">
+            <label for="spinms">Spin length</label>
+            <input type="range" id="spinms" min="0" max="2" step="1" value="1"
+              aria-label="Spin length">
+            <div class="ticks" aria-hidden="true"><span>2.5 s</span><span>4.5 s</span><span>7 s</span></div>
+          </div>
+        </div>
+
+        <div class="paste">
+          <!-- The name lives here because this is the block that edits the Class.
+               A Group you can create but not name is a Group called "New class". -->
+          <input type="text" id="groupname" aria-label="Group name" placeholder="Group name">
+          <!-- A problem with the name belongs beside the name, not under a button
+               further down the drawer. It appears as the Teacher types, so the
+               fix and the complaint are in the same place at the same time. -->
+          <div class="nameerr" id="nameerr" hidden></div>
+          <textarea id="pastebox" spellcheck="false" aria-label="Type or paste entries, one per line"
+            placeholder="Type one entry per line — names, topics, anything"></textarea>
+          <button class="pbtn" id="usebtn">Save class</button>
+          <div class="hintline" id="savehint" style="padding:0">Saved in your spreadsheet.</div>
+        </div>
+
+        <!--
+          Sessions. A Session is a frozen snapshot of this Group's Entries together
+          with its Pods, under a name, and loading one REPLACES what is on screen
+          rather than merging into it — which is the whole reason a snapshot stays
+          internally consistent and nothing anywhere has to reconcile anything.
+
+          It lives below the Class itself because that is the order of the work: you
+          build a Class once, and you save arrangements of it all year.
+        -->
+        <div class="sessions" id="sessions">
+          <h4>Sessions</h4>
+          <div class="slist" id="slist"></div>
+          <div class="srow">
+            <input type="text" id="sname" aria-label="Session name" placeholder="Name this session">
+            <button class="sbtn" id="ssave">Save</button>
+          </div>
+          <div class="nameerr" id="serr" hidden></div>
+        </div>
+
+        <!--
+          Last thing in the drawer, quiet, and red because it is the only control
+          here that destroys anything. It asks once rather than opening a dialog:
+          a modal in front of a class is worse than a button that changes its mind,
+          and the sandboxed frame may not be allowed to open one anyway.
+        -->
+        <button class="delgroup" id="delgroup" hidden>Delete this group</button>
+      </aside>
+
+      <main class="stage">
+        <!-- Both the way back and the edge you brush against. Hovering it peeks
+             the sidebar open without committing; clicking it commits. -->
+        <button class="nub" id="expand" aria-label="Expand the sidebar"><span>expand</span>&raquo;</button>
+
+        <!-- Board mode hides the rail, and with it the button that turned it on. The
+             way out therefore has to be written where the way in used to be, or a
+             Teacher who forgets the key is left with a wheel, no chrome and a class
+             watching. It lives inside the stage on purpose: the reveal and the
+             round-end card paint over it rather than having to work around it. -->
+        <div class="boardhint">Esc to close board mode</div>
+
+        <div class="stage-inner">
+
+          <div class="stage-wheel">
+            <div class="wheelwrap">
+              <svg id="wheel" class="wheel" viewBox="0 0 1000 1000" role="img" aria-label="Picker wheel">
+                <g id="rotor"></g>
+                <circle class="bezel" cx="500" cy="500" r="470"/>
+              </svg>
+              <!--
+                The needle is a whale, nose down — which for a whale is upside
+                down, and that is the joke. It is still a needle first: the snout
+                is dead centre and it is the only part that touches a wedge, so
+                what it points at is never ambiguous. The flukes ride clear of
+                the rim where the flap during a spin reads from the back row.
+              -->
+              <div class="pointer" id="pointer" aria-hidden="true"><i class="whale"></i></div>
+
+              <!--
+                The end of a Round. The wheel shrinks honestly all the way down —
+                three wedges, two, one — and when the last Entry is picked there is
+                nothing left to spin, so rather than a Spin button that silently
+                does nothing, the wheel fades out and this takes its place.
+
+                It sits over the wheel because that is where everyone in the room
+                is already looking, and it says something a Teacher can read aloud
+                rather than just presenting a control.
+              -->
+              <div class="roundend" id="roundend" hidden>
+                <p class="roundend-word" id="roundword">Everyone has had a turn.</p>
+                <button class="ract primary" id="roundreset">Start a new round</button>
+              </div>
+              <div class="hub" id="hub">PW</div>
+            </div>
+            <button class="spin" id="spinbtn">Spin</button>
+            <div class="hint" id="hint">Space to spin &middot; B hides the chrome &middot; F11 fills the board &middot; Esc closes the result</div>
+          </div>
+
+          <div class="stage-pods">
+            <div class="podbar">
+              <div class="field">
+                <label for="podby">Split by</label>
+                <select id="podby">
+                  <option value="size">Pods of…</option>
+                  <option value="count">Number of pods</option>
+                </select>
+              </div>
+              <input type="number" id="podn" min="2" max="12" value="4" aria-label="Pod size or count">
+              <!-- One button, not two: "Reshuffle" did exactly what "Make pods"
+                   did, so it says Reshuffle once there are pods to reshuffle. -->
+              <button class="go" id="makepods">Make pods</button>
+              <button class="swtoggle" id="podfull" aria-pressed="false">
+                <span>Full names</span>
+                <span class="sw" aria-hidden="true"></span>
+              </button>
+              <span class="podnote" id="podnote"></span>
+            </div>
+            <!-- Soft, and it goes when you touch anything: it is telling you why
+                 these pods already exist, not asking you for something. -->
+            <div class="savednote" id="savednote" hidden>Loaded from this group's saved pods.</div>
+            <div class="podgrid" id="podgrid"></div>
+          </div>
+
+        </div>
+
+        </div>
+      <!--
+        The result is a banner across the wheel, not a curtain over it. Three
+        consequences, all deliberate: the wheel stays visible above and below it,
+        the Spin button underneath stays live so a teacher can go straight again,
+        and a click anywhere outside the banner dismisses it. The layer itself is
+        transparent to the pointer — only the banner catches clicks — which is
+        what keeps the button underneath reachable.
+
+        The cost is stated rather than hidden: the name is no longer full-screen,
+        so it is smaller than the reveal it replaces, and the back-row check panel
+        will say by how much.
+      -->
+      <div class="reveal" id="reveal" hidden>
+        <div class="reveal-band">
+          <div class="reveal-eyebrow" id="revealEyebrow">Surfaced</div>
+          <div class="reveal-name" id="revealName"></div>
+          <!--
+            No buttons. Spinning again is the Spin button still sitting live under
+            the banner, and dismissing is a click anywhere off it — so a "Spin
+            again" and a "FINished" in here were two more things to read that did
+            nothing the screen was not already offering. What is left is the one
+            move the banner is the only place to make: marking an Absence.
+          -->
+          <button class="rtext" id="absentbtn">Not here today</button>
+          <div class="reveal-foot">
+            <button class="revtoggle" id="elimbtn" aria-pressed="true">
+              <span id="elimword">Picked names come off the wheel</span>
+              <span class="sw" aria-hidden="true"></span>
+            </button>
+            <div class="reveal-meta" id="revealMeta"></div>
+          </div>
+        </div>
+      </div>
+        <!--
+          Asked in the page rather than in a dialog box. A sandboxed frame may not
+          be allowed to open a real one, and a modal in front of a class is worse
+          than a question that sits still and waits.
+        -->
+        <div class="ask" id="ask" hidden>
+          <div class="ask-card">
+            <p class="ask-text" id="asktext"></p>
+            <div class="ask-acts">
+              <button class="ract primary" id="askyes"></button>
+              <button class="ract" id="askno"></button>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  </div>
+
+  <?!= include_('Client'); ?>
+  </body>
+  <? } ?>
+</html>

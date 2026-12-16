@@ -1,0 +1,26 @@
+samples/*real*
+samples/*Real*
+*.db
+*.sqlite*
+
+# machine-local Claude Code settings (output style etc.)
+.claude/
+
+# clasp deployment pointer (not a secret, but machine-local)
+apps-script/.deployment-id
+apps-script/.clasp.json
+preview.html
+shot.png
+.iconbuild-*
+.shot/
+
+# clasp project pointer for provisioning (machine-local)
+provisioning/.clasp.json
+
+# credentials and keys, in case one lands here by accident
+.env*
+*.pem
+*.key
+credentials*.json
+token.enc
+.clasprc.json

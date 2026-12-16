@@ -1,0 +1,8 @@
+# Everything outside this directory belongs to the repo, not to the Apps Script project.
+**/**
+!appsscript.json
+!Code.js
+!Index.html
+!Styles.html
+!Client.html
+!Whale.html
